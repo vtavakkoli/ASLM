@@ -1,0 +1,21 @@
+name: CPU tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e .
+      - run: OMP_NUM_THREADS=2 python -m unittest discover -s tests -v
+      - run: |
+          python -m aslm.data --synthetic --output data/ci --train-tokens 5000 --val-tokens 500 --test-tokens 500
+          for variant in dense spectral adaptive native progressive; do
+            python -m aslm.train --device cpu --preset tiny --variant "$variant" --data data/ci --steps 2 --context 32 --batch-size 2 --val-batches 1 --output "logs/$variant.pt"
+            python -m aslm.evaluate --device cpu --backend coo --data data/ci --checkpoint "logs/$variant.pt" --windows 2 --prompts 2 --tokens 8 --repeats 1 --output "logs/$variant.json"
+          done
+        env:
+          OMP_NUM_THREADS: '2'
