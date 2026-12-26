@@ -27,7 +27,6 @@ def profiles(campaign,short_steps):
       "profile-bf16-bf16":["--k","32","--steps","0","--codec","bfloat16","--dtype","bfloat16","--activation-dtype","bfloat16","--profile-tokens","4"],
       "dense-bf16":["--mode","reference","--dtype","bfloat16","--steps","0","--profile-tokens","4"],
       "progressive48":["--k","48","--progressive-tol","0.05","--nested","--steps",str(short_steps),"--profile-tokens","4"],
-      "progressive48-full":["--k","48","--steps",str(short_steps)],
       "persistent32":["--k","32","--scope","all","--persistent","--steps",str(short_steps),"--profile-tokens","4"],
       "dense-distill-short":["--mode","dense-distill","--steps",str(short_steps)],
       "distill32-short":["--k","32","--steps",str(short_steps)],
@@ -47,6 +46,10 @@ def profiles(campaign,short_steps):
     else:
         schedules=(500,1000,5000)
         scratch_steps=5000
+        # Do not repeat exactly the same short schedule under two names.
+        if short_steps in schedules:
+            for n in ("dense-distill-short","distill32-short","distill48-short"):
+                out.pop(n,None)
     for steps in schedules:
         for name,extra in (("dense-distill",["--mode","dense-distill"]),("distill32",["--k","32"]),("distill48",["--k","48"])):
             out[f"{name}-{steps}"]=extra+["--steps",str(steps)]

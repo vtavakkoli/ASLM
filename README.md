@@ -1,5 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
+[![Version](https://img.shields.io/badge/version-0.9.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v09--hardware-aware-spectral-language-model)
+[![V0.9 integration](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml)
 [![Research](https://img.shields.io/badge/status-research%20prototype-8b5cf6)](https://github.com/vtavakkoli/ASLM)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.4%2B-EE4C2C)](https://pytorch.org/)
@@ -21,6 +23,8 @@ ASLM investigates whether useful neural representations can be learned and compu
 | 0.5 | progressive | Nested coefficient tiers; input-dependent local error bound selects the smallest eligible tier |
 | 0.6 | backend | Direct packed-int8 Triton sparse multiplication; COO and CSR reference backends |
 | 0.7 | width | Teacher-forced multi-token heads, parallel block verification and cache cropping |
+| 0.8 | [distilled](#v08--activation-aware-distilled-spectral-models) | Pretrained conversion, activation-aware budgets and direct packed tiles |
+| 0.9 | [hardware-aware](#v09--hardware-aware-spectral-language-model) | Structured columns, fused CUDA kernels, progressive tiers and native training |
 
 V0.6 and V0.7 are execution options over the trained architecture, not separate pretrained checkpoints. All variants train from scratch with the same corpus and objective; optional auxiliary prediction can be disabled with `--mtp-weight 0`.
 

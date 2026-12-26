@@ -113,6 +113,7 @@ class V09Tests(unittest.TestCase):
                 layer.pack()
                 x=torch.randn(2,3,40,device="cuda")
                 actual=layer(x)
+                self.assertFalse(layer._cache)
                 layer.backend="reference"
                 expected=layer(x)
                 torch.testing.assert_close(actual,expected,rtol=3e-3,atol=2e-3)

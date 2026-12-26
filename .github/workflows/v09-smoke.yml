@@ -32,7 +32,14 @@ jobs:
           python -u -m aslm.v09_benchmark --device cpu --confirm checkpoints/v09-smoke --eval-fold 1 --output logs/v09-confirm.json
       - name: Native scratch and matched dense training
         run: |
-          python -u -m aslm.v09_benchmark --device cpu --dtype float32 --activation-dtype float32 --backend reference --mode scratch --scope all --corpus synthetic --suite fast50 --limit 2 --steps 2 --calibration 1 --windows 2 --context 16 --prompts 1 --tokens 2 --repeats 1 --k 32 --output logs/v09-native-smoke.json
+          python -u -m aslm.v09_benchmark --device cpu --dtype float32 --activation-dtype float32 --backend reference --mode scratch --scope all --corpus synthetic --suite fast50 --limit 2 --steps 2 --calibration 1 --windows 2 --context 16 --prompts 1 --tokens 2 --repeats 1 --k 32 --output logs/v09-native-smoke.json --save-model checkpoints/v09-native-smoke
+      - name: Native scratch checkpoint confirmation
+        run: |
+          python -u -m aslm.v09_benchmark --device cpu --confirm checkpoints/v09-native-smoke --reference-checkpoint checkpoints/v09-native-smoke-dense --eval-fold 1 --output logs/v09-native-confirm.json
+      - name: Matched pretrained dense control and confirmation
+        run: |
+          python -u -m aslm.v09_benchmark --device cpu --dtype float32 --mode dense-distill --corpus synthetic --suite fast50 --limit 3 --steps 2 --calibration 2 --windows 2 --context 32 --prompts 1 --tokens 4 --repeats 1 --output logs/v09-dense-smoke.json --save-model checkpoints/v09-dense-smoke
+          python -u -m aslm.v09_benchmark --device cpu --confirm checkpoints/v09-smoke --reference-checkpoint checkpoints/v09-dense-smoke --eval-fold 1 --output logs/v09-matched-confirm.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
