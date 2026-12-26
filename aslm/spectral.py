@@ -13,7 +13,7 @@ def transform(x, basis):
 
 
 class SpectralLinear(nn.Module):
-    def __init__(self, n, m, tile=8, k=16, max_k=None, adaptive=False, native=False):
+    def __init__(self, n, m, tile=8, k=16, max_k=None, adaptive=False, native=False, source_weight=None):
         super().__init__()
         if n % tile or m % tile:
             raise ValueError("layer dimensions must be multiples of tile")
@@ -21,9 +21,15 @@ class SpectralLinear(nn.Module):
         self.ni, self.no = n // tile, m // tile
         self.k, self.capacity = k, max_k or k
         self.adaptive, self.native = adaptive, native
-        self.register_buffer("basis", torch.tensor(dct_rows(tile), dtype=torch.float32))
-        w = torch.empty(m, n)
-        nn.init.kaiming_uniform_(w, a=math.sqrt(5))
+        device = source_weight.device if source_weight is not None else None
+        self.register_buffer("basis", torch.tensor(dct_rows(tile), dtype=torch.float32, device=device))
+        if source_weight is None:
+            w = torch.empty(m, n)
+            nn.init.kaiming_uniform_(w, a=math.sqrt(5))
+        else:
+            if tuple(source_weight.shape) != (m, n):
+                raise ValueError("source weight shape mismatch")
+            w = source_weight.detach().float()
         s = w.reshape(self.no, tile, self.ni, tile).permute(0, 2, 1, 3)
         s = (self.basis @ s @ self.basis.T).flatten(-2)
         idx = s.abs().topk(self.capacity, dim=-1).indices

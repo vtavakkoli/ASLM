@@ -1,0 +1,36 @@
+name: SmolLM2 FastEval-50 CPU
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/smol.py'
+      - 'aslm/smol_benchmark.py'
+      - 'aslm/fast50.py'
+      - 'aslm/spectral.py'
+      - '.github/workflows/smol-fast50.yml'
+jobs:
+  fast50:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e . "transformers>=4.45"
+      - name: Pretrained FastEval-50 (dense vs MLP top-48)
+        run: |
+          python -u -m aslm.smol_benchmark --device cpu --scope mlp --k 48 --backend gemm --limit 50 --tokens 16 --output logs/smol-fast50-cpu.json
+      - name: Full-rank FP32 sanity (5 cases)
+        run: |
+          python -u -m aslm.smol_benchmark --device cpu --scope all --k 64 --backend gemm --no-quantize --limit 5 --tokens 8 --output logs/smol-full64-cpu.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smol-fast50-cpu-reports
+          path: logs/smol-*.json

@@ -144,3 +144,96 @@ Do not commit private credentials, machine names, local paths, raw logs or archi
 **Status:** implementation is an experimental research baseline, not a trained or validated large language model. No measured model quality, 2× speedup, or novelty claim is made. DCT, sparsity, progressive approximation and speculative generation have related prior work; the research hypothesis is their integration into native, locally error-controlled spectral computation.
 
 
+
+## Pretrained experiment — ASLM-SmolLM2-135M
+
+An independent transfer experiment converts the existing Apache-2.0
+[SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct)
+checkpoint (approximately 134.5M parameters) into ASLM spectral projections. It
+keeps the original tokenizer, embeddings, RoPE, attention, layer norms, KV cache,
+nonlinearities and output head. This is post-training conversion, not the native
+persistent-state V0.4 architecture, and not a newly pretrained model.
+
+Each selected Llama-style projection is split into 8×8 tiles, transformed by the
+orthonormal DCT, and retains its own top-K coefficient magnitudes. The default
+packs retained coefficients as INT8. The spatial activation is transformed on
+input and output of each projection; multiplication takes place in spectral
+coordinates. The original spatial weight is not reconstructed. Full-rank
+unquantized spectral GEMM is a numerical control. The `gemm` backend expands
+a dense spectral matrix for a diagnostic comparison; the `triton` backend
+executes packed sparse coefficients directly. Expanded caches count toward
+runtime memory. The hybrid option uses dense spectral GEMM only for multi-row
+prefill and packed decode. Native nonlinear replacement and support learning
+would require separate training and are not claimed here.
+
+### FastEval-50 profiles
+
+| Profile | Projection scope | Coefficients per 8×8 tile | Execution |
+|---|---|---:|---|
+| full64 | All | 64 | FP32 spectral GEMM control |
+| mlp48 | MLP | 48 | INT8 auto |
+| mlp32 | MLP | 32 | INT8 auto |
+| all48 | Attention + MLP | 48 | INT8 auto |
+| all32 | Attention + MLP | 32 | INT8 auto |
+| all16 | Attention + MLP | 16 | INT8 auto |
+| mlp32-gemm | MLP | 32 | INT8 expanded spectral GEMM |
+| mlp32-hybrid | MLP | 32 | INT8 packed decode + spectral GEMM prefill |
+
+Each profile runs a matched dense baseline on the same device before
+conversion. The 50 short-answer questions use the previous lab's deterministic
+five categories (arithmetic, reasoning, knowledge, extraction, code).
+Strict normalized answer correctness, per-case regressions, answer-token NLL
+and accuracy, exact generated-token agreement, generation throughput, latency,
+retained energy, packed storage and expanded execution memory are measured
+separately. A short-answer score is not a comprehensive language-model
+benchmark. Different output lengths can affect throughput, so latency is
+reported separately. No speculative verification is used here: unlike
+speculation, lossy projection conversion may change target outputs.
+
+```bash
+python -m pip install -e . "transformers>=4.45"
+mkdir -p logs
+nohup python -u scripts/launch_smol.py --gpus auto --limit 50 \
+  --tokens 24 --output-dir logs/smol135m-fast50 --save-models \
+  > logs/smol135m-launch.log 2>&1 &
+```
+
+The scheduler runs one profile per idle allocated GPU, using existing CUDA
+visibility and cooperative locks. `--save-models` is optional and saves
+converted weights, recipe, configuration and tokenizer, not expanded caches.
+Use unique output folders for subsequent runs.
+
+```bash
+python scripts/summarize_smol.py logs/smol135m-fast50
+tail -f logs/smol135m-fast50/*.log
+```
+
+To test just one profile on a specific allocated device:
+
+```bash
+python -u -m aslm.smol_benchmark --device cuda:0 --scope mlp --k 48 \
+  --backend auto --limit 50 --tokens 24 \
+  --output logs/smol-mlp48.json --save-model checkpoints/smol-mlp48
+```
+
+To load a saved custom checkpoint:
+
+```python
+from aslm.smol import load_packed
+model, tokenizer = load_packed("checkpoints/smol-mlp48", device="cuda:0", backend="auto")
+```
+
+The custom checkpoint uses ASLM's loader, not standard
+`AutoModelForCausalLM.from_pretrained`. Keep checkpoint directories private
+unless prepared for distribution with the original model license and notices.
+
+To share results without private raw logs, paths or model weights:
+
+```bash
+ZIP="logs/ASLM-Smol135M-Fast50-$(date +%Y%m%d-%H%M%S).zip"
+zip -j "$ZIP" logs/smol135m-fast50/*.json
+echo "$ZIP"
+```
+
+The benchmark JSON contains numerical experiment fields only (no prompt or
+generated text/token IDs). Review any raw error logs locally before sharing.
