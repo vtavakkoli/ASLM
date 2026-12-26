@@ -7,3 +7,20 @@ logs/
 checkpoints/
 *.pt
 *.bin
+
+# Local configuration, credentials and experiment exports
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+.ssh/
+credentials.json
+secrets.json
+*.log
+*.zip
+*.safetensors

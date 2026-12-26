@@ -110,17 +110,28 @@ python -m aslm.evaluate --checkpoint logs/smoke/progressive-42.pt \
 
 Use a fresh filename for each `--backend coo|csr|triton`, `--epsilon`, `--width` or `--no-quantize` ablation. Omit epsilon to use all retained coefficients. Set width 1 for greedy-only measurement. The kernel profiler also compares supported backends against a dense spectral layer.
 
-### 4. Collect results
+### 4. Collect and download results
 
 ```bash
 python scripts/summarize.py logs/smoke
-cd logs
-ZIP="ASLM-Results-$(date +%Y%m%d-%H%M%S).zip"
-zip -r "$ZIP" smoke smoke-launch.log -x '*.pt' '*.tmp'
+ZIP="logs/ASLM-Results-$(date +%Y%m%d-%H%M%S).zip"
+python scripts/export_results.py logs/smoke --output "$ZIP"
 echo "$ZIP"
 ```
 
+The export includes allowlisted numerical metrics, per-prompt exactness and token counts,
+job status, and structured progress logs. It excludes checkpoints, datasets, raw
+generated token IDs, command lines, absolute paths, hardware identifiers,
+free-form errors, and raw logs. Review the archive before sharing externally.
+For failed experiments, review any traceback locally before sharing it separately.
 
+To download, use your own SSH alias and repository location on the compute host:
+
+```bash
+scp 'YOUR_SSH_ALIAS:YOUR_REPOSITORY_PATH/logs/ASLM-Results-YYYYMMDD-HHMMSS.zip' .
+```
+
+Do not commit private credentials, machine names, local paths, raw logs or archives.
 
 ## Scientific acceptance criteria
 
@@ -132,4 +143,4 @@ echo "$ZIP"
 
 **Status:** implementation is an experimental research baseline, not a trained or validated large language model. No measured model quality, 2× speedup, or novelty claim is made. DCT, sparsity, progressive approximation and speculative generation have related prior work; the research hypothesis is their integration into native, locally error-controlled spectral computation.
 
-Research project: Vahid Tavakkoli.
+
