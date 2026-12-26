@@ -18,6 +18,9 @@ for file in sorted(a.run.glob("*.json")):
     if "recipe" not in d:
         continue
     s=d.get("summary")
+    if s and "baseline_choice_accuracy" in s:
+        print(f"{file.stem:16} {s['completed']}/{s['expected']} | choice accuracy {s['baseline_choice_accuracy']:.1%} -> {s['aslm_choice_accuracy']:.1%} | regressions {s['choice_regressions']} | choice agreement {s['choice_agreement']:.1%}")
+        continue
     if not s:
         print(f"{file.stem:16} {d.get('status','pending')} dense {d.get('baseline_completed',0)}/{d['evaluation']['limit']}")
         continue

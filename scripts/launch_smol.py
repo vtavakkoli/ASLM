@@ -105,6 +105,14 @@ def main():
                         with (run/(name+".log")).open("w") as log:
                             rc=subprocess.run(cmd,cwd=ROOT,env=dict(os.environ,CUDA_VISIBLE_DEVICES=uuid,
                                               PYTHONUNBUFFERED="1"),stdout=log,stderr=subprocess.STDOUT).returncode
+                        if rc==0:
+                            choice=[sys.executable,"-u","-m","aslm.smol_choice","--device","cuda:0",
+                                    "--dtype",a.dtype,"--limit",str(a.limit),
+                                    "--output",str(run/(name+"-choice.json"))]+PROFILES[name]
+                            update(name,status="running",phase="choice")
+                            with (run/(name+"-choice.log")).open("w") as log:
+                                rc=subprocess.run(choice,cwd=ROOT,env=dict(os.environ,CUDA_VISIBLE_DEVICES=uuid,
+                                                  PYTHONUNBUFFERED="1"),stdout=log,stderr=subprocess.STDOUT).returncode
                         update(name,status="passed" if rc==0 else "failed",exit_code=rc)
                     except Exception:
                         update(name,status="failed")

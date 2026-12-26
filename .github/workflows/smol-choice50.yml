@@ -1,0 +1,29 @@
+name: SmolLM2 four-choice FastEval-50 CPU
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/smol_choice.py'
+      - '.github/workflows/smol-choice50.yml'
+jobs:
+  choice50:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e . "transformers>=4.45"
+      - name: Evaluate 50 balanced choices
+        run: python -u -m aslm.smol_choice --device cpu --scope mlp --k 48 --backend gemm --limit 50 --output logs/smol-mlp48-choice.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smol-choice50-cpu-report
+          path: logs/smol-mlp48-choice.json

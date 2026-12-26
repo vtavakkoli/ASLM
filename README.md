@@ -237,3 +237,10 @@ echo "$ZIP"
 
 The benchmark JSON contains numerical experiment fields only (no prompt or
 generated text/token IDs). Review any raw error logs locally before sharing.
+
+**Companion multiple-choice evaluation:** the initial pretrained CPU experiment
+showed a strict-answer floor effect (both models scored 0/50). Each GPU profile
+therefore also runs a four-choice version of the same 50 questions with
+balanced correct-letter positions and conditional likelihood scoring, independent
+of generated answer formatting. Report both protocols; four-choice accuracy is
+not the same metric as free-form generation accuracy. Chance accuracy is 25%.

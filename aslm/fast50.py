@@ -33,3 +33,30 @@ def selected(limit):
 def correct(text, answer):
     norm = lambda x: re.sub(r"[.!?]+$", "", x.strip().lower()).strip()
     return norm(text) == norm(answer)
+
+
+def options_for(category, question, answer, index):
+    """Four unique choices, deliberately balanced correct-label positions."""
+    rng = random.Random(16051 + index)
+    if category == "arithmetic":
+        n = int(answer)
+        pool = [str(n+d) for d in (-10,-1,1,10,20,100) if n+d >= 0]
+    elif category == "reasoning":
+        pool = re.findall(r"\d+", question) + [str(int(answer)+1),str(int(answer)+2)]
+    elif category == "knowledge":
+        pool = ["Paris","Tokyo","Rome","Ottawa","Cairo","Oslo","Madrid","Lisbon","Athens","Helsinki"]
+    elif category == "extraction":
+        word = question.rstrip(".").split()[-1]
+        pool = [word[1:4], word[-3:], word[:3][::-1], word[2:5], "xyz"]
+    elif category == "code":
+        pool = [str(n) for n in range(7)]
+    else:
+        raise ValueError("unrecognized category")
+    distractors = list(dict.fromkeys(x for x in pool if x != answer))
+    if len(distractors) < 3:
+        raise ValueError("too few distractors")
+    rng.shuffle(distractors)
+    choices = distractors[:3]
+    label = index % 4
+    choices.insert(label, answer)
+    return choices, label

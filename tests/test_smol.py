@@ -1,5 +1,5 @@
 import unittest
-from aslm.fast50 import cases, selected, correct
+from aslm.fast50 import cases, selected, correct, options_for
 try:
     import torch
 except ImportError:
@@ -12,6 +12,10 @@ class Fast50Tests(unittest.TestCase):
         self.assertEqual(len(set(x[0] for x in selected(5))),5)
         self.assertTrue(correct(" Paris. ","Paris"))
         self.assertFalse(correct("The answer is Paris","Paris"))
+        for i,(category,question,answer) in enumerate(cases()):
+            options,label=options_for(category,question,answer,i)
+            self.assertEqual(len(set(options)),4)
+            self.assertEqual(options[label],answer)
 
 
 @unittest.skipIf(torch is None,"PyTorch not installed")
