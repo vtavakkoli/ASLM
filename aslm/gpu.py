@@ -41,3 +41,45 @@ def packed_mm(x, ptr, col, val, scale, tile, out_features):
             x, ptr, col, val, scale.contiguous(), out, x.shape[1], out_features,
             x.shape[1] // tile, tile, 128, num_warps=4)
     return out
+
+# V0.8: read packed tiles directly. No global sparse-row/column expansion.
+# One program computes one output spectral coordinate for one token.
+if triton is not None:
+    @triton.jit
+    def _tile_mv(X, IND, VAL, OFF, SCALE, Y,
+                 N: tl.constexpr, M: tl.constexpr, NI: tl.constexpr,
+                 TILE: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        token = tl.program_id(1)
+        ob = row // TILE
+        r = row % TILE
+        lane = tl.arange(0, BLOCK)
+        ib = lane // TILE
+        slot = lane % TILE
+        valid = ib < NI
+        block_id = ob * NI + ib
+        off = block_id * (TILE + 1) + r
+        lo = tl.load(OFF + off, valid, other=0).to(tl.int32)
+        hi = tl.load(OFF + off + 1, valid, other=0).to(tl.int32)
+        active = valid & (slot < hi - lo)
+        pos = block_id * K + lo + slot
+        local = tl.load(IND + pos, active, other=0).to(tl.int32) % TILE
+        v = tl.load(VAL + pos, active, other=0).to(tl.float32)
+        scale = tl.load(SCALE + block_id, valid, other=0).to(tl.float32)
+        x = tl.load(X + token * N + ib * TILE + local, active, other=0).to(tl.float32)
+        tl.store(Y + token * M + row, tl.sum(v * scale * x, 0))
+
+
+def tile_mm(x, indices, values, offsets, scales, tile, out_features):
+    """Native tile-index execution: persistent bytes are the input codec itself."""
+    if triton is None or not x.is_cuda:
+        raise RuntimeError("native tile backend requires CUDA and Triton")
+    import torch
+    x = x.contiguous()
+    out = torch.empty((x.shape[0], out_features), device=x.device, dtype=torch.float32)
+    if x.shape[0]:
+        block = triton.next_power_of_2(x.shape[1])
+        _tile_mv[(out_features, x.shape[0])](x, indices.contiguous(), values.contiguous(),
+            offsets.contiguous(), scales.contiguous(), out, x.shape[1], out_features,
+            x.shape[1]//tile, tile, values.shape[-1], block, num_warps=4 if block<=2048 else 8)
+    return out

@@ -1,0 +1,44 @@
+name: V0.8 pretrained CPU smoke
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/v08*.py'
+      - 'tests/test_v08.py'
+      - '.github/workflows/v08-smoke.yml'
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e . "transformers>=4.45"
+      - name: V0.8 unit and integration tests
+        run: python -m unittest discover -s tests -p test_v08.py -v
+      - name: Tiny real pretrained distillation and evaluation
+        run: |
+          python -u -m aslm.v08_benchmark --device cpu --scope all --k 56 --adaptive --persistent --backend gemm --corpus synthetic --limit 5 --steps 2 --calibration 2 --windows 3 --context 32 --prompts 2 --tokens 4 --repeats 1 --output logs/v08-smoke.json --save-model checkpoints/v08-smoke
+      - name: Verify packed checkpoint reload
+        run: |
+          python - <<'PY'
+          import torch
+          from aslm.v08 import load08
+          model,tok=load08("checkpoints/v08-smoke",device="cpu")
+          ids=tok("The future is",return_tensors="pt").input_ids
+          with torch.no_grad():
+              assert torch.isfinite(model(input_ids=ids).logits).all()
+          print("Packed reload: PASS")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v08-smoke-report
+          path: logs/v08-smoke.json

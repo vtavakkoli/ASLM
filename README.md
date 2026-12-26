@@ -244,3 +244,118 @@ therefore also runs a four-choice version of the same 50 questions with
 balanced correct-letter positions and conditional likelihood scoring, independent
 of generated answer formatting. Report both protocols; four-choice accuracy is
 not the same metric as free-form generation accuracy. Chance accuracy is 25%.
+
+## V0.8 — Activation-aware distilled spectral models
+
+The first pretrained GPU experiment showed exact full-rank conversion but
+quality degradation after pruning and expensive expanded execution caches.
+V0.8 adds a separate research pipeline, without changing V0.7 checkpoints.
+
+| Version | Implemented component |
+|---|---|
+| 0.8.0 | High-retention K56 and K60 magnitude controls |
+| 0.8.1 | Teacher activation second-moment calibration and weighted top-K |
+| 0.8.2 | Layer-specific discrete coefficient budgets under a global coefficient count |
+| 0.8.3 | QAT-style retained-coefficient training using logit KL, next-token CE and normalized intermediate hidden-state MSE |
+| 0.8.4 | Direct local packed tile Triton kernel; byte-sized local indices and local row offsets, no expanded CSR/COO index cache |
+| 0.8.5 | Persistent orthonormal spectral residual stream for Llama-style models, with spectral-coordinate RMSNorm |
+| 0.8.6 | WikiText-2 held-out perplexity, FastEval-50 content-choice, ARC-Easy and HellaSwag likelihood scoring |
+| 0.8.7 | Equal-length cached decode comparison and independent dense BF16 / bitsandbytes INT8 controls |
+
+### Scientific details
+
+For a tile coefficient S[i,j] the score is S[i,j]^2 E[z[j]^2], where
+z is the block-DCT of the actual teacher input. This is a diagonal covariance
+approximation, not a global error certificate. The adaptive planner allocates
+discrete increments to maximize a normalized local proxy per additional
+coefficient under the specified global count. It is not guaranteed globally
+optimal and the actual weighted mean K can be less than the requested budget.
+
+Distillation updates only the selected coefficients; all unconverted weights
+stay frozen. The objective is temperature-scaled teacher KL plus CE and
+normalized hidden-state MSE. Simulated INT8 quantization uses a straight-through
+rounding estimator. Training uses differentiable **dense spectral GEMM**, not
+the frozen sparse kernel. Reported retained-energy statistics refer to the
+initial selected teacher support (before distillation).
+
+The persistent mode keeps the embedding/residual stream in DCT coordinates
+between decoder layers, applies RMSNorm's learned spatial diagonal as small
+spectral tile matrices, and converts Q/K/V and MLP gate/up outputs into spatial
+coordinates for the unchanged RoPE, attention and nonlinearities. Attention
+outputs and MLP down projections return directly to spectral residual
+coordinates. Final normalization returns to spatial coordinates for the tied
+vocabulary head. This adapter requires `input_ids`, Llama-style layers and
+`--scope all`; it is not a new natively pretrained architecture.
+
+The direct tile kernel reads the local packed representation; unlike the
+previous row/column backend, it does not allocate expanded persistent weight
+indices or reconstructed weights. It is experimental and may still be slower
+than GEMM, especially at high retention. `--backend gemm` is a diagnostic
+control that materializes a dense **spectral** matrix. `--backend auto` selects
+tile on CUDA with Triton, GEMM otherwise; the actual backend and expanded cache
+bytes are reported. No GPU speedup is claimed before measurement.
+
+### Run V0.8 experiments on allocated GPUs
+
+```bash
+python -m pip install -e '.[data,int8]'
+mkdir -p logs
+nohup python -u scripts/launch_v08.py --gpus auto --suite all \
+  --limit 50 --calibration 16 --steps 50 --context 128 \
+  --windows 50 --prompts 5 --tokens 64 --repeats 2 \
+  --output-dir logs/aslm-v08-full > logs/aslm-v08-launch.log 2>&1 &
+```
+
+This launches eleven independent profiles, one per idle visible allocated GPU:
+K56/K60 magnitude controls, activation-aware K56, adaptive K56, distilled K56,
+distilled adaptive K56, persistent full-rank control, persistent distilled K56,
+GEMM control, BF16 dense reference, and bitsandbytes INT8 dense reference.
+The INT8 reference requires CUDA, bitsandbytes and accelerate; an unavailable
+backend fails visibly rather than masquerading as INT8. `--profiles` selects a
+subset, and `--save-models` stores packed checkpoints excluding the controls.
+For a quick first pass use `--suite fast50 --steps 20 --windows 10`.
+
+```bash
+python scripts/summarize_v08.py logs/aslm-v08-full
+tail -f logs/aslm-v08-full/*.log
+```
+
+Data: WikiText-2 train provides nonoverlapping calibration then distillation
+windows, while test supplies held-out perplexity and decode prompts.
+ARC-Easy test and HellaSwag validation use seeded 50-example samples;
+candidate continuation likelihoods are length-normalized and raw likelihood
+accuracy is also reported. FastEval-50 now additionally uses actual answer
+content rather than a letter prompt. These are research samples, not official
+full-benchmark lm-evaluation-harness scores. Dataset downloads require access
+to Hugging Face; `--corpus synthetic` is a smoke-test fixture, not evidence of
+real language modeling quality. Equal-length decode fixes the number of new
+tokens, warms up both paths and synchronizes CUDA for timed repeats. Peak
+allocated GPU memory is measured with the teacher removed for student decode.
+Independent BF16/INT8 controls use identical prompts, seed, and length; tensor
+bytes count registered tensors, not all auxiliary third-party quantization
+state. Compare independent profiles cautiously because GPU load can differ.
+
+After choosing a candidate using fold 0, rerun the chosen profile and precision
+controls with `--eval-fold 1` and the same seed, context and sample sizes, which
+uses disjoint windows and external-task samples. The fixed FastEval-50 content
+questions are unchanged across folds. Training does not use either held-out
+fold. Accuracy/regressions and likelihood drift must be reported separately
+from throughput, and 50-question samples are not a statistical guarantee.
+
+```bash
+python -m aslm.v08_benchmark --device cuda:0 --scope all --k 56 \
+  --adaptive --persistent --steps 50 --limit 50 --suite all \
+  --output logs/v08-persistent.json --save-model checkpoints/v08-persistent
+```
+
+Reload with `from aslm.v08 import load08; model, tokenizer = load08("checkpoints/v08-persistent", device="cuda:0")`.
+The custom checkpoint is not a standard AutoModel checkpoint. Keep the original
+model license/notice when distributing weights.
+
+Share numerical JSON only, without raw logs, local infrastructure identifiers or weights:
+
+```bash
+ZIP="logs/ASLM-V08-Results-$(date +%Y%m%d-%H%M%S).zip"
+zip -j "$ZIP" logs/aslm-v08-full/*.json
+echo "$ZIP"
+```

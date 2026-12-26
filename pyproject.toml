@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aslm"
-version = "0.7.0"
+version = "0.8.0"
 description = "Adaptive Spectral Language Model research laboratory"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.4", "numpy>=1.24"]
@@ -12,6 +12,7 @@ dependencies = ["torch>=2.4", "numpy>=1.24"]
 [project.optional-dependencies]
 data = ["datasets>=3", "transformers>=4.45"]
 gpu = ["triton>=3"]
+int8 = ["bitsandbytes>=0.43", "accelerate>=0.30"]
 
 [tool.setuptools.packages.find]
 include = ["aslm*"]
