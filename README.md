@@ -359,3 +359,148 @@ ZIP="logs/ASLM-V08-Results-$(date +%Y%m%d-%H%M%S).zip"
 zip -j "$ZIP" logs/aslm-v08-full/*.json
 echo "$ZIP"
 ```
+
+## V0.9 — Hardware-Aware Spectral Language Model
+
+V0.8 GPU observations on SmolLM2-135M-Instruct motivate regular coefficient
+groups. The packed tile codec reduced memory but did not beat dense BF16.
+V0.9 preserves the V0.8 pipeline and adds the following experimental tracks.
+
+| Version | Implementation |
+|---|---|
+| 0.9.0 | Separate warm CUDA-event stage attribution and PyTorch CPU/CUDA kernel profiling; never mix instrumentation into published throughput |
+| 0.9.1 | Matched dense projection distillation: identical corpus windows, optimizer, loss, token budget, seed and precision schedule |
+| 0.9.2 | K16/24/32/40/48 arbitrary top-K and regular-column screen |
+| 0.9.3 | Per-tile shared input-frequency columns; compact ordered byte indices and contiguous values for eight outputs |
+| 0.9.4 | Direct CUDA/Triton INT8 or BF16 coefficient loads, fused dequantization, multiply-accumulate and optional inverse DCT; separate input DCT/cast |
+| 0.9.5 | Activation-dependent nested coefficient tiers with a local omitted-column norm bound and same-checkpoint full-cap ablation |
+| 0.9.6 | 500, 1000 and 5000 step schedules with matched dense controls |
+| 0.9.7 | Randomly initialized native spectral residual model, paired with a dense random-init model trained on the same tokens; tiny/smol sizes |
+| 0.9.8 | Frozen packed checkpoint reload, independently sampled fold, optional matched trained dense reference |
+
+### Representation and progressive bound
+
+For each 8x8 coefficient tile, choose c=K/8 input-frequency columns ranked by
+their summed output-row spectral energy (optionally weighted by teacher
+activation second moments). Each column contributes 8 coefficients. This
+regularity is different from arbitrary individual top-K; it sacrifices some
+selection flexibility for aligned loads and index sharing. The GPU kernel
+reads one byte index per retained input-frequency column and either int8 or
+BF16 coefficients. It does not construct an expanded sparse or dense weight
+matrix. FP32 accumulators are used, not integer tensor cores. The native
+kernel is experimental and may still underperform optimized dense GEMM. The
+dense spectral reference backend expands/cache matrices and is a correctness
+control, not evidence of compressed execution.
+
+For a packed full-cap spectral operator S and a lower nested tier S_c, the
+local exact-arithmetic bound is
+
+```text
+|| (S - S_c) z ||_2 <= sum_j || (S - S_c)[:,j] ||_2 * |z_j|
+choose the smallest c with bound <= tolerance * ||z||_2 * ||S||_F
+```
+
+The norm vectors are computed from **packed** (dequantized) values, so the
+comparison is with the same full-cap packed model, not the original dense
+teacher. GPU routing stays on-device; the packed kernel loops only over
+selected column chunks. This bound does not certify end-to-end generation
+accuracy, finite-precision arithmetic, or error relative to the original
+teacher. Dynamic routing and small reductions have overhead. The reference
+backend intentionally computes every candidate tier rather than promising
+speedup. Set `--profile-tokens 4` to collect tier utilization separately from
+timed runs. Progressive jobs also measure the same packed checkpoint with
+routing disabled, controlling for differences in training. Nested training
+alternates full and reduced tiers while optimizing the existing support.
+
+For native scratch, a Llama-style attention skeleton starts from random
+initialization, with directly initialized spectral projection coefficients
+and random column supports. Embedding, residual RMSNorm and tied output
+weights are trained in spectral coordinates; attention/RoPE and MLP
+nonlinearities remain spatial. This is native coordinate training, not a
+pretrained conversion or a claim of pretrained-level quality after 5000
+steps. A tiny native model is the default; `--scratch-size smol` uses the full
+source-model shape (more expensive). Scratch pairs report actual trainable
+parameter counts and equal token budget, not equal active parameter counts.
+Dense and spectral distillation use the same named projections, but dense
+has all their weights trainable. Low-precision optimizer parameters use
+FP32 master weights; forward/gradient arithmetic can still differ by
+precision/layout.
+
+### GPU test and experiment campaigns
+
+```bash
+python -m pip install -e '.[data,gpu]'
+python -m unittest discover -s tests -p test_v09.py -v
+mkdir -p logs
+nohup python -u scripts/launch_v09.py --gpus auto --campaign screen \
+  --limit 50 --calibration 16 --context 128 --windows 50 --prompts 5 \
+  --tokens 64 --repeats 2 --short-steps 500 --save-models \
+  --output-dir logs/aslm-v09-screen > logs/aslm-v09-screen.log 2>&1 &
+```
+
+Use only GPUs allocated to the current job. Cooperative ASLM locks and
+live GPU memory/utilization checks avoid scheduling on busy visible cards.
+`--campaign smoke` uses two training steps by default; set
+`--suite fast50 --limit 5 --windows 3 --context 32 --prompts 1 --tokens 8 --repeats 1`
+for a compact end-to-end check. `--campaign screen` covers the sparsity sweep,
+profiled precision variants, dense BF16 reference, progressive and persistent
+variants, and shorter distillation controls. `--campaign all` additionally
+runs every 500/1000/5000-step dense and spectral control, plus native scratch
+pairs. The long experiments may take substantially longer than V0.8.
+`--profiles` selects individual jobs; `--train-windows` optionally fixes the
+number of unique training windows (cycled deterministically), otherwise
+each schedule uses one disjoint training window per step. Calibration,
+training and test windows are separate. A 5000-step run at context 128
+requires 640,000 training input tokens plus calibration.
+
+The launcher requires the CUDA backend for spectral runs and does not
+silently substitute a reference backend. On a CPU, use the direct benchmark
+with `--device cpu --backend reference`. The two precision profiling variants
+use BF16 model activations and either INT8 or BF16 spectral weights; arbitrary
+top-K uses FP32 spectral arithmetic as a V0.8 control. Other screening
+profiles default to FP32 spectral activations for a matched comparison.
+Timings, memory, prediction agreement, NLL, perplexity and regression counts
+are recorded in numerical JSON; no generated text is exported.
+
+```bash
+watch -n 10 python scripts/summarize_v09.py logs/aslm-v09-screen
+tail -f logs/aslm-v09-screen/*.log
+```
+
+### Confirm a selected candidate without retraining
+
+Pick a model only after reviewing fold 0, and do not tune on the confirmation
+fold. Use the same seed and evaluation sample sizes stored in its checkpoint.
+External task samples and WikiText test windows are disjoint between folds;
+the fixed FastEval-50 questions are necessarily repeated. Dense BF16 and
+dense trained controls should be measured on the same allocated GPU.
+
+```bash
+python -u -m aslm.v09_benchmark --device cuda:0 \
+  --confirm logs/aslm-v09-screen/distill32-short-model \
+  --eval-fold 1 --profile-tokens 4 \
+  --output logs/v09-confirm-original.json
+
+python -u -m aslm.v09_benchmark --device cuda:0 \
+  --confirm logs/aslm-v09-screen/distill32-short-model \
+  --reference-checkpoint logs/aslm-v09-screen/dense-distill-short-model \
+  --eval-fold 1 --output logs/v09-confirm-matched.json
+```
+
+For native scratch confirmation, `--reference-checkpoint` must point to the
+paired `<native-profile>-model-dense` saved next to the native checkpoint.
+Checkpoints are custom, reloadable via
+`from aslm.v09 import load09; model, tokenizer, recipe, metadata = load09(folder, device)`.
+The fixed support is stored together with packed codes and geometry;
+no conversion from the source weights is needed after reload. Only distribute
+weights with the applicable source-model license/notice. The CPU smoke
+workflow uses synthetic data and short training solely to validate the
+pipeline; it cannot establish a GPU speedup or real-task quality improvement.
+
+Share numerical results only:
+
+```bash
+ZIP="logs/ASLM-V09-Results-$(date +%Y%m%d-%H%M%S).zip"
+zip -j "$ZIP" logs/aslm-v09-screen/*.json
+echo "$ZIP"
+```

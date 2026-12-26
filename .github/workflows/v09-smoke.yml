@@ -1,0 +1,40 @@
+name: V0.9 CPU and pretrained integration
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/v09*.py'
+      - 'aslm/gpu09.py'
+      - 'tests/test_v09.py'
+      - '.github/workflows/v09-smoke.yml'
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e . "transformers>=4.45"
+      - name: V0.9 unit and integration tests
+        run: python -m unittest discover -s tests -p test_v09.py -v
+      - name: Pretrained progressive distillation and same-checkpoint ablation
+        run: |
+          python -u -m aslm.v09_benchmark --device cpu --dtype float32 --activation-dtype float32 --backend reference --corpus synthetic --suite fast50 --limit 3 --steps 2 --calibration 2 --windows 2 --context 32 --prompts 1 --tokens 4 --repeats 1 --k 32 --progressive-tol 0.05 --nested --profile-tokens 2 --output logs/v09-smoke.json --save-model checkpoints/v09-smoke
+      - name: Independent checkpoint confirmation
+        run: |
+          python -u -m aslm.v09_benchmark --device cpu --confirm checkpoints/v09-smoke --eval-fold 1 --output logs/v09-confirm.json
+      - name: Native scratch and matched dense training
+        run: |
+          python -u -m aslm.v09_benchmark --device cpu --dtype float32 --activation-dtype float32 --backend reference --mode scratch --scope all --corpus synthetic --suite fast50 --limit 2 --steps 2 --calibration 1 --windows 2 --context 16 --prompts 1 --tokens 2 --repeats 1 --k 32 --output logs/v09-native-smoke.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v09-smoke-report
+          path: logs/v09-*.json
