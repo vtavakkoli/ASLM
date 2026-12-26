@@ -55,7 +55,7 @@ This bound selects a tier independently for each input row. It does **not** cert
 - Triton: direct packed sparse row computation, int8 loads and FP32 accumulation; experimental, not yet hardware-tuned. COO/CSR may expand values for reference computation. Runtime cache bytes are reported separately.
 - Evaluation: same hashed document split, fixed held-out token windows, next-token perplexity and accuracy, kernel timings/error, per-prompt generated IDs, acceptance, target calls, throughput, cache bytes and peak CUDA allocated memory. Greedy/speculative outputs must match within each frozen model; cross-model quality is evaluated separately.
 
-## Quick start on LRZ / Linux
+## Quick start on Linux
 
 ```bash
 git clone https://github.com/vtavakkoli/ASLM.git
@@ -120,11 +120,7 @@ zip -r "$ZIP" smoke smoke-launch.log -x '*.pt' '*.tmp'
 echo "$ZIP"
 ```
 
-Download the printed filename from your local machine:
 
-```bash
-scp lrz-quantum:~/research/ASLM/logs/ASLM-Results-YYYYMMDD-HHMMSS.zip .
-```
 
 ## Scientific acceptance criteria
 
