@@ -8,7 +8,12 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from uuid import uuid4
 from launch import inventory,busy,ROOT
+
+# Import without requiring torch or NumPy in the lightweight launcher.
+sys.path.insert(0,str(ROOT))
+from aslm.v12_checkpoints import cleanup_incomplete
 
 
 def main():
@@ -24,6 +29,14 @@ def main():
     if a.world_size<1 or a.wait_seconds<1 or not args:p.error("provide positive GPU count and training arguments after --")
     if a.dry_run:
         print(f"Would reserve {a.world_size} GPUs, then run native training with {args}");return
+    # Resolve the explicitly requested output directory before starting
+    # workers; do not clean a directory that existed before this launch.
+    output=None
+    for i,arg in enumerate(args):
+        if arg=="--output" and i+1<len(args):output=Path(args[i+1])
+        elif arg.startswith("--output="):output=Path(arg.split("=",1)[1])
+    if output is None:p.error("training arguments must include --output")
+    if not output.is_absolute():output=ROOT/output
     visible=os.environ.get("CUDA_VISIBLE_DEVICES")
     permitted=set(visible.split(",")) if visible is not None else None
     requested=None if a.gpus=="auto" else set(a.gpus.split(","))
@@ -48,10 +61,22 @@ def main():
                 # Final prelaunch check; no processes on other GPUs are killed.
                 if not any(busy(u,a.gpu_memory_limit) for _,u in chosen):
                     print(f"Reserved physical GPUs: {[i for i,_ in chosen]}",flush=True)
-                    env=dict(os.environ,CUDA_VISIBLE_DEVICES=",".join(u for _,u in chosen),PYTHONUNBUFFERED="1")
+                    launch_id=uuid4().hex
+                    env=dict(os.environ,CUDA_VISIBLE_DEVICES=",".join(u for _,u in chosen),PYTHONUNBUFFERED="1",
+                             ASLM_TRAIN_LAUNCH_ID=launch_id)
                     command=[sys.executable,"-m","torch.distributed.run","--standalone",
                              f"--nproc-per-node={a.world_size}","--module","aslm.v12_train",*args]
-                    return subprocess.call(command,cwd=ROOT,env=env)
+                    new_output=not output.exists() and not output.is_symlink()
+                    rc=subprocess.call(command,cwd=ROOT,env=env)
+                    if rc!=0 and new_output:
+                        try:
+                            marker=output/".aslm-launch-id"
+                            if not marker.is_file() or marker.read_text()!=launch_id:return rc
+                            removed,preserved=cleanup_incomplete(output)
+                            for path in removed:print(f"Removed incomplete save: {path.name}",flush=True)
+                            for path in preserved:print(f"Preserved potentially recoverable save: {path.name}",flush=True)
+                        except OSError as exc:print(f"Checkpoint cleanup failed: {type(exc).__name__}",flush=True)
+                    return rc
         print(f"Waiting for {a.world_size} idle GPU slots ({len(chosen)} available in last check)",flush=True)
         time.sleep(10)
     raise SystemExit("Required idle GPUs unavailable before timeout")

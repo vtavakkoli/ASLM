@@ -7,12 +7,13 @@ import torch
 import torch.distributed.checkpoint as dcp
 from .v11_delta import DeltaSpectralLM,DeltaConfig
 from .smol_benchmark import write_report
+from .v12_checkpoints import complete
 
 
 def export(checkpoint,output,dtype="float32"):
     checkpoint=Path(checkpoint);output=Path(output)
-    meta=json.loads((checkpoint/"metadata.json").read_text())
-    if meta.get("status")!="checkpoint":raise ValueError("checkpoint is incomplete")
+    meta=complete(checkpoint)
+    if meta is None:raise ValueError("checkpoint is incomplete or its weights have been retired")
     model=DeltaSpectralLM(DeltaConfig(**meta["delta_config"]))
     # Distributed checkpoints permit loading a subset of saved keys into
     # a single-device tensor state, without recreating optimizer moments.

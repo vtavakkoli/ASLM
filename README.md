@@ -1,6 +1,6 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.12.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v012--aslm-native-2b)
+[![Version](https://img.shields.io/badge/version-0.12.1-7c3aed)](https://github.com/vtavakkoli/ASLM#v012--aslm-native-2b)
 [![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
 [![V0.11 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml)
 [![V0.10 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml)
@@ -974,11 +974,39 @@ python -u scripts/launch_v12.py --gpus auto --world-size 8 -- \
   --precision bfloat16 --micro-batch 1 --accumulation 4 \
   --tokens 1048576 --save-every 128 --log-every 10 \
   --resume logs/aslm-native-2b-pilot/checkpoint-131072 \
+  --keep-checkpoints 1 --prune-resume-checkpoint \
   --output logs/aslm-native-2b-1m
 ```
 
+### V0.12.1: automatic checkpoint rotation
+
+Each distributed save is staged in a `checkpoint-N.incomplete` directory,
+then atomically renamed after the distributed checkpoint and tokenizer
+metadata are finalized. By default `--keep-checkpoints 1` retains only the
+newest complete checkpoint in the current run. Older checkpoint tensor
+shards (including optimizer state) are deleted **after** the replacement
+commits. Metadata, tokenizer files and training logs remain available.
+Set a larger retention count or `--keep-checkpoints 0` to retain all.
+
+When resuming across run directories, `--prune-resume-checkpoint` explicitly
+includes the source checkpoint in retention. Never use it if the source
+checkpoint must remain independently resumable. Unrelated experiments,
+pretrained caches and V0.10 baselines are never scanned or removed.
+
+On a failed worker-group exit the GPU launcher removes ASLM-owned partial
+checkpoint staging directories lacking finalized DCP metadata. It preserves
+a potentially recoverable staging directory if DCP metadata exists.
+No complete checkpoint is removed merely because training failed.
+
+**Peak disk budget:** safe rotation needs room for both the old and new
+checkpoint during the save, about 48 GB (decimal) for two 2B Adam states,
+plus other files. The stable checkpoint footprint is about 24 GB. This
+protects the last valid checkpoint; it cannot bypass a filesystem quota.
+
 Consolidate a checkpoint for portable inference or the existing evaluation
-suite (allow ~8 GB for FP32 weights on disk and sufficient CPU memory):
+suite (allow ~8 GB for FP32 weights on disk and sufficient CPU memory).
+Use the latest retained checkpoint; the following is the 131,072-token
+pilot example, before any continuation that prunes it:
 
 ```bash
 python -m aslm.v12_export --checkpoint logs/aslm-native-2b-pilot/checkpoint-131072 \

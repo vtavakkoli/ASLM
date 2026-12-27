@@ -13,10 +13,12 @@ from torch.nn import functional as F
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import get_state_dict,set_state_dict
+from torch.distributed.elastic.multiprocessing.errors import record
 from .v11_delta import DeltaConfig,DeltaSpectralLM
 from .v12_config import spec,counts
 from .v12_data import sha256_file
 from .smol_benchmark import write_report
+from .v12_checkpoints import begin,commit,prune,complete
 
 
 class TrainState:
@@ -46,6 +48,7 @@ def barrier(world):
     if world>1:dist.barrier()
 
 
+@record
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--preset",choices=("tiny","2b"),default="2b")
@@ -58,10 +61,14 @@ def main():
     p.add_argument("--save-every",type=int,default=100);p.add_argument("--log-every",type=int,default=10)
     p.add_argument("--seed",type=int,default=42);p.add_argument("--threads",type=int,default=4)
     p.add_argument("--resume",help="completed distributed checkpoint directory")
+    p.add_argument("--keep-checkpoints",type=int,default=1,help="keep newest N complete checkpoints in this run (0=keep all)")
+    p.add_argument("--prune-resume-checkpoint",action="store_true",help="include the explicitly resumed checkpoint in retention, only after a newer checkpoint commits")
     p.add_argument("--no-activation-checkpointing",action="store_true")
     a=p.parse_args()
-    if min(a.tokens,a.micro_batch,a.accumulation,a.save_every,a.log_every,a.threads)<1 or a.lr<=0 or a.warmup_steps<0:
+    if min(a.tokens,a.micro_batch,a.accumulation,a.save_every,a.log_every,a.threads)<1 or a.lr<=0 or a.warmup_steps<0 or a.keep_checkpoints<0:
         p.error("invalid settings")
+    if a.prune_resume_checkpoint and (not a.resume or a.keep_checkpoints==0):
+        p.error("--prune-resume-checkpoint requires --resume and positive retention")
     rank,world,device=setup(a.device,a.threads)
     try:run(a,rank,world,device)
     finally:
@@ -81,6 +88,8 @@ def run(a,rank,world,device):
     root=Path(a.output)
     if rank==0:
         root.mkdir(parents=True,exist_ok=False)
+        if os.environ.get("ASLM_TRAIN_LAUNCH_ID"):
+            (root/".aslm-launch-id").write_text(os.environ["ASLM_TRAIN_LAUNCH_ID"])
         if sha256_file(data_dir/"train.npy")!=meta["train_data_sha256"] or sha256_file(data_dir/"tokenizer"/"tokenizer.json")!=meta["tokenizer_sha256"]:
             raise RuntimeError("prepared data or tokenizer checksum mismatch")
     barrier(world)
@@ -111,8 +120,8 @@ def run(a,rank,world,device):
     state=TrainState(model,optimizer)
     step=0;total_steps=a.tokens//per_step
     if a.resume:
-        checkpoint=Path(a.resume);old=json.loads((checkpoint/"metadata.json").read_text())
-        if old.get("status")!="checkpoint" or old.get("settings")!=settings:
+        checkpoint=Path(a.resume);old=complete(checkpoint)
+        if old is None or old.get("settings")!=settings:
             raise ValueError("resume requires a completed checkpoint and identical tokenizer/data/model/training settings")
         step=old["steps"]
         if not 0<=step<total_steps:raise ValueError("resume token cursor is not before new target")
@@ -123,9 +132,12 @@ def run(a,rank,world,device):
             "settings":settings,"protocol":{"tokens":a.tokens,"milestones":[a.tokens],"context":context,"batch":batch*world*a.accumulation,
                 "seed":a.seed,"data_seed":meta["data_seed"],"precision":a.precision,"corpus":meta["corpus"],
                 "lr":a.lr,"tiny":a.preset=="tiny","k":c.k,"rank":c.delta_rank,"attention_every":c.attention_every,"chunk":c.chunk},
-            "train_data_sha256":meta["train_data_sha256"],"history":[]}
+            "train_data_sha256":meta["train_data_sha256"],"history":[],
+            "checkpoint_retention":{"keep":a.keep_checkpoints,"include_resume":a.prune_resume_checkpoint,"events":[]}}
     if rank==0:
         print(f"Native {a.preset}: {actual:,} trainable parameters; {world} ranks; {per_step:,} tokens/step",flush=True)
+        print(f"Checkpoint retention: {a.keep_checkpoints or 'all'}; "
+              f"estimated FP32 Adam checkpoint {actual*12/1e9:.2f} GB",flush=True)
         write_report(root/"training.json",report)
     start=time.monotonic();start_step=step
     while step<total_steps:
@@ -159,15 +171,26 @@ def run(a,rank,world,device):
                 print(f"Train {row['tokens']:,}/{a.tokens:,} | step {step}/{total_steps} | loss {row['loss']:.4f} | {tps:.1f} tok/s | ETA {row['eta_seconds']:.0f}s",flush=True)
                 write_report(root/"training.json",report)
         if step%a.save_every==0 or step==total_steps:
-            folder=root/f"checkpoint-{step*per_step}"
-            if rank==0:folder.mkdir()
+            cursor=step*per_step
+            folder=root/f"checkpoint-{cursor}.incomplete"
+            if rank==0:
+                begin(root,cursor)
+                print(f"Saving checkpoint at {cursor:,} tokens (staging)",flush=True)
             barrier(world)
             dcp.save({"training":state},checkpoint_id=str(folder/"shards"))
             barrier(world)
             if rank==0:
                 shutil.copytree(data_dir/"tokenizer",folder/"tokenizer")
-                write_report(folder/"metadata.json",{**report,"status":"checkpoint","actual_tokens":step*per_step,"steps":step})
-                print(f"Checkpoint: {folder.name}",flush=True)
+                write_report(folder/"metadata.json",{**report,"status":"checkpoint","actual_tokens":cursor,"steps":step})
+                final=commit(folder)
+                print(f"Checkpoint: {final.name}",flush=True)
+                # The replacement is committed before old tensor shards are
+                # retired. Preserve metadata and training reports.
+                removed=prune(root,final,a.keep_checkpoints,a.resume if a.prune_resume_checkpoint else None)
+                report["checkpoint_retention"]["events"].append({
+                    "committed_tokens":cursor,"retired_checkpoints":[p.name for p in removed]})
+                for p in removed:print(f"Retired checkpoint weights: {p.name}",flush=True)
+                write_report(root/"training.json",report)
             barrier(world)
     if rank==0:
         report["status"]="completed";write_report(root/"training.json",report)

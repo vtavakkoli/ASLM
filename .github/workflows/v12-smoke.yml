@@ -6,6 +6,8 @@ on:
       - 'aslm/*12*'
       - 'aslm/v11_delta.py'
       - 'tests/test_v12.py'
+      - 'tests/test_v12_checkpoints.py'
+      - 'scripts/launch_v12.py'
       - '.github/workflows/v12-smoke.yml'
 jobs:
   native-cpu:
@@ -22,15 +24,23 @@ jobs:
           python-version: '3.11'
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e . "transformers>=5.2"
-      - name: Native architecture unit tests
-        run: python -m unittest discover -s tests -p test_v12.py -v
+      - name: Native architecture and transactional checkpoint unit tests
+        run: |
+          python -m unittest discover -s tests -p test_v12.py -v
+          python -m unittest discover -s tests -p test_v12_checkpoints.py -v
       - name: Train an independent tokenizer and a tiny native model
         run: |
           python -m aslm.v12_data --source synthetic --vocab-size 512 --tokenizer-docs 300 --context 16 --tokens 128 --output logs/v12-data
-          python -m aslm.v12_train --preset tiny --data logs/v12-data --device cpu --precision float32 --tokens 64 --micro-batch 1 --accumulation 1 --save-every 4 --threads 2 --output logs/v12-train
+          python -m aslm.v12_train --preset tiny --data logs/v12-data --device cpu --precision float32 --tokens 64 --micro-batch 1 --accumulation 1 --save-every 2 --threads 2 --output logs/v12-train
+          test ! -d logs/v12-train/checkpoint-32/shards
+          test -f logs/v12-train/checkpoint-32/metadata.json
+          test -f logs/v12-train/checkpoint-64/shards/.metadata
       - name: Resume training and export portable checkpoint
         run: |
-          python -m aslm.v12_train --preset tiny --data logs/v12-data --device cpu --precision float32 --tokens 128 --micro-batch 1 --accumulation 1 --save-every 4 --threads 2 --output logs/v12-resume --resume logs/v12-train/checkpoint-64
+          python -m aslm.v12_train --preset tiny --data logs/v12-data --device cpu --precision float32 --tokens 128 --micro-batch 1 --accumulation 1 --save-every 2 --threads 2 --output logs/v12-resume --resume logs/v12-train/checkpoint-64 --prune-resume-checkpoint
+          test ! -d logs/v12-train/checkpoint-64/shards
+          test ! -d logs/v12-resume/checkpoint-96/shards
+          test -f logs/v12-resume/checkpoint-128/shards/.metadata
           python -m aslm.v12_export --checkpoint logs/v12-resume/checkpoint-128 --output logs/v12-portable
           python -m aslm.v11_generate --checkpoint logs/v12-portable --device cpu --dtype float32 --backend reference --threads 2 --prompt "A researcher studies" --tokens 2
           python -m aslm.v11_benchmark --checkpoint logs/v12-portable --device cpu --dtype float32 --threads 2 --corpus synthetic --suite fast50 --limit 2 --windows 2 --context 16 --prompts 1 --tokens 2 --repeats 1 --fold 1 --output logs/v12-eval.json
