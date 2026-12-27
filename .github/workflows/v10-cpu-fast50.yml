@@ -1,0 +1,36 @@
+name: V0.10 actual models CPU FastEval-50
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/v10-cpu-fast50.yml'
+jobs:
+  fast50:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [smol, qwen]
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e '.[v10]'
+      - name: Paired pretrained BF16 FastEval-50 and repeated fixed-length decode
+        run: |
+          for variant in pretrained-dense pretrained-spectral; do
+            python -u -m aslm.v10_benchmark --model "${{ matrix.model }}" --variant "$variant" --device cpu --dtype bfloat16 --k 32 --threads 2 --corpus wikitext103 --suite fast50 --limit 50 --windows 8 --context 64 --prompts 3 --tokens 32 --repeats 3 --fold 1 --output "logs/${{ matrix.model }}-$variant.json"
+          done
+          python scripts/summarize_v10.py logs --output logs/aggregate.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v10-fast50-${{ matrix.model }}
+          path: logs/*.json

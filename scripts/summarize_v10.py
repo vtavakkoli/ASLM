@@ -68,7 +68,7 @@ def main():
         e=d["evaluation"];r=d["full"];pc=d["parameter_counts"]
         print(f"{d['model']:4} {d['variant']:19} {d['actual_tokens']:10,} seed={d['train_protocol'].get('seed','-')} "
               f"{e['device']}:{e['threads']} {e['dtype']} fold{e['fold']} | {accuracy(r):7.2%} | {r['lm']['perplexity']:9.2f} | {r['tps']:8.2f} "
-              f"| trainable={pc.get('trainable_parameters',pc.get('original_dense_parameters',0))/1e6:.2f}M")
+              f"| {'trainable' if 'trainable_parameters' in pc else 'source parameters'}={pc.get('trainable_parameters',pc.get('original_dense_parameters',0))/1e6:.2f}M")
         if "controller" in d:
             c=d["controller"];q=c["result"]
             print(f"  controller enabled={c['enabled']}  tier={q['controller_tier_fraction']['decode']:.2f} "
