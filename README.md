@@ -638,3 +638,25 @@ echo "$ZIP"
 CPU smoke tests validate numerical/parity and integration behavior only,
 not full-corpus quality, CUDA correctness, or acceleration. All speed or
 quality claims require the corresponding completed numerical reports.
+
+### Verified CPU integration and initial real-model benchmark
+
+[CPU validation](https://github.com/vtavakkoli/ASLM/actions/runs/52077537234)
+passed all 870 CPU numerical checks, five V0.10 unit tests, and all 13
+tiny native pipeline jobs. The
+[actual-model FastEval-50 benchmark](https://github.com/vtavakkoli/ASLM/actions/runs/52077883993)
+used the two original pretrained backbones, BF16, two CPU threads, 50 fixed
+multiple-choice questions, eight held-out WikiText-103 windows, and three
+32-token decode prompts with three timing repeats per prompt.
+
+| Pretrained model | Dense decode (tok/s) | K32 compact decode (tok/s) | Speedup | Dense accuracy | Compact accuracy | Dense PPL | Compact PPL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SmolLM2-135M | 39.17 | 40.70 | 1.039x | 50% | 24% | 54.13 | 2,870,853.50 |
+| Qwen3.5-0.8B | 18.87 | 19.98 | 1.059x | 72% | 26% | 62.35 | 118,131.79 |
+
+These are **untrained pretrained-weight conversions**, not native-trained
+ASLM checkpoints. The modest CPU speedups do not compensate for the
+severe quality loss. Model tensor storage fell by approximately 29.5%
+and 17.5%, respectively. Neither result establishes a useful compressed
+language model or a CPU-over-CUDA advantage. Full-size 5M/10M native
+training and CUDA numerical/performance confirmation remain pending.
