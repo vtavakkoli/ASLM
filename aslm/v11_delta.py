@@ -6,11 +6,12 @@ decode. No pretrained conversion, no Qwen implementation dependency.
 """
 from dataclasses import dataclass,asdict,replace
 import math
-from types import SimpleNamespace
+from typing import NamedTuple
 import torch
 from torch import nn
 from torch.nn import functional as F
 from .v10 import CompactLinear,Recipe10,count,source_config
+from .v08 import basis_for
 from . import gpu11
 
 
@@ -29,6 +30,8 @@ class DeltaConfig:
     k:int=32
     spectral:bool=True
     rope_theta:float=10000.
+    direct_init:bool=False
+    native_intermediates:bool=False
     def __post_init__(self):
         if min(self.vocab_size,self.layers,self.dim,self.heads,self.kv_heads,self.head_dim,
                self.ff,self.delta_rank,self.attention_every,self.chunk)<1:
@@ -42,8 +45,22 @@ class DeltaConfig:
 
 class FixedDeltaProjection(CompactLinear):
     """Fixed support stored once; selected DCT and gather also during training."""
-    def __init__(self,base,recipe,input_spectral,output_spectral):
-        super().__init__(base,recipe)
+    def __init__(self,base,recipe,input_spectral,output_spectral,*,n=None,m=None):
+        if base is not None:
+            super().__init__(base,recipe)
+        else:
+            # V0.12 native initialization: never construct and discard a
+            # dense spatial weight; initialize the trainable compact bank.
+            nn.Module.__init__(self)
+            if not n or not m or n%8 or m%8 or recipe.learned:
+                raise ValueError("fixed native projection requires aligned geometry")
+            self.n,self.m=n,m;self.ni,self.no=n//8,m//8
+            self.c=recipe.k//8;self.learned=False;self.temperature=recipe.temperature
+            self.register_buffer("basis",basis_for(8,None))
+            self.register_buffer("scores",torch.rand(self.ni,8)*.1)
+            self.weight=nn.Parameter(torch.empty(m,self.ni*self.c))
+            nn.init.normal_(self.weight,std=.02*math.sqrt(8/self.c))
+            self.bias=None;self.frozen=False;self._active=self.c;self._cache=None
         self.input_spectral=input_spectral;self.output_spectral=output_spectral
         idx=super().support().detach()
         self.register_buffer("fixed_support",idx.contiguous())
@@ -66,6 +83,8 @@ class FixedDeltaProjection(CompactLinear):
 
 
 def linear(c,n,m,input_spectral=False,output_spectral=False):
+    if c.spectral and c.direct_init:
+        return FixedDeltaProjection(None,Recipe10(c.k,"all",False,True),input_spectral,output_spectral,n=n,m=m)
     base=nn.Linear(n,m,bias=False)
     nn.init.normal_(base.weight,std=.02)
     if not c.spectral:return base
@@ -161,10 +180,12 @@ class DeltaMixer(nn.Module):
 class GlobalMixer(nn.Module):
     def __init__(self,c):
         super().__init__();self.h,self.kvh,self.r=c.heads,c.kv_heads,c.head_dim
-        self.q_proj=linear(c,c.dim,self.h*self.r,True,False)
-        self.k_proj=linear(c,c.dim,self.kvh*self.r,True,False)
-        self.v_proj=linear(c,c.dim,self.kvh*self.r,True,False)
-        self.o_proj=linear(c,self.h*self.r,c.dim,False,True)
+        # For a from-scratch native model these are learned attention-head
+        # coordinates, not reconstructed pretrained spatial activations.
+        self.q_proj=linear(c,c.dim,self.h*self.r,True,c.native_intermediates)
+        self.k_proj=linear(c,c.dim,self.kvh*self.r,True,c.native_intermediates)
+        self.v_proj=linear(c,c.dim,self.kvh*self.r,True,c.native_intermediates)
+        self.o_proj=linear(c,self.h*self.r,c.dim,c.native_intermediates,True)
         self.register_buffer("inv_frequency",c.rope_theta**(-torch.arange(0,self.r,2).float()/self.r),persistent=False)
 
     def rope(self,x,start):
@@ -196,9 +217,9 @@ class Block(nn.Module):
         self.norm1=Norm(c.dim);self.norm2=Norm(c.dim)
         self.mixer=GlobalMixer(c) if global_attention else DeltaMixer(c)
         self.mlp=nn.Module()
-        self.mlp.gate_proj=linear(c,c.dim,c.ff,True,False)
-        self.mlp.up_proj=linear(c,c.dim,c.ff,True,False)
-        self.mlp.down_proj=linear(c,c.ff,c.dim,False,True)
+        self.mlp.gate_proj=linear(c,c.dim,c.ff,True,c.native_intermediates)
+        self.mlp.up_proj=linear(c,c.dim,c.ff,True,c.native_intermediates)
+        self.mlp.down_proj=linear(c,c.ff,c.dim,c.native_intermediates,True)
     def forward(self,x,cache,position):
         norm=self.norm1(x)
         v,state=self.mixer(norm,cache,position) if self.global_attention else self.mixer(norm,cache)
@@ -213,12 +234,18 @@ class HybridCache:
     states:tuple
 
 
+class HybridOutput(NamedTuple):
+    logits:torch.Tensor
+    past_key_values:HybridCache|None
+
+
 class DeltaSpectralLM(nn.Module):
     def __init__(self,c):
         super().__init__();self.config=c
         self.embed=nn.Embedding(c.vocab_size,c.dim);nn.init.normal_(self.embed.weight,std=.02)
         self.blocks=nn.ModuleList([Block(c,(i+1)%c.attention_every==0 or i==c.layers-1) for i in range(c.layers)])
         self.norm=Norm(c.dim)
+        self.activation_checkpointing=False
 
     def get_input_embeddings(self):return self.embed
 
@@ -230,10 +257,14 @@ class DeltaSpectralLM(nn.Module):
         if len(old)!=len(self.blocks):raise ValueError("invalid cache layer count")
         x=self.embed(input_ids);states=[]
         for block,cache in zip(self.blocks,old):
-            x,new=block(x,cache,position)
-            if use_cache:states.append(new)
+            if self.training and self.activation_checkpointing and not use_cache:
+                from torch.utils.checkpoint import checkpoint
+                x=checkpoint(lambda z,layer=block:layer(z,None,position)[0],x,use_reentrant=False)
+            else:
+                x,new=block(x,cache,position)
+                if use_cache:states.append(new)
         if logits_to_keep:x=x[:,-logits_to_keep:]
-        return SimpleNamespace(logits=F.linear(self.norm(x),self.embed.weight),
+        return HybridOutput(logits=F.linear(self.norm(x),self.embed.weight),
             past_key_values=HybridCache(position+input_ids.shape[1],tuple(states)) if use_cache else None)
 
     @torch.inference_mode()

@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.11.1-7c3aed)](https://github.com/vtavakkoli/ASLM#v011--delta-spectral-hybrid-and-execution-optimization)
+[![Version](https://img.shields.io/badge/version-0.12.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v012--aslm-native-2b)
+[![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
 [![V0.11 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml)
 [![V0.10 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml)
 [![V0.9 integration](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml)
@@ -879,3 +880,117 @@ python -m aslm.v11_generate \
 
 Current V0.11 experiments are research prototypes. No speed or quality
 advantage is claimed until the corresponding full benchmark passes.
+
+## V0.12 — ASLM Native 2B
+
+**Independent, from-scratch text-only causal language model.** The 2B
+preset does not download any Qwen model, configuration, tokenizer, or
+weights. A native byte-level BPE tokenizer is trained on the supplied
+training corpus. The architecture is a hybrid of ASLM's compact
+spectral-coordinate projections, gated delta recurrent memory, and
+periodic grouped-query attention. It is not a Qwen checkpoint or a
+Qwen-compatible drop-in replacement.
+
+| Geometry | ASLM Native 2B |
+|---|---:|
+| Trainable parameters | 2,002,785,840 |
+| Vocabulary | 65,536 |
+| Hidden dimension | 2,560 |
+| Layers | 40 (30 delta, 10 global) |
+| Attention heads / KV heads | 20 / 5 |
+| Attention head dimension / recurrent rank | 128 / 64 |
+| SwiGLU intermediate width | 10,112 |
+| Fixed spectral columns | 4 of 8 per input tile |
+| Output embedding | Tied |
+| Pilot context | 256 |
+
+Direct compact initialization eliminates temporary dense spatial weight
+matrices. Residuals, recurrent states and FFN intermediates stay in
+learned spectral coordinates; the global attention head coordinates are
+also learned directly. There is no explicit DCT/IDCT in ordinary
+projection forward passes for this preset. This is a fixed-support
+coordinate-domain network: its coordinates need not correspond to
+physical frequencies, its support is not yet learned, and speed/quality
+advantages remain hypotheses. Standard dense operations remain in gates,
+normalization, embeddings and attention. No inference speedup or
+pretrained language quality is claimed.
+
+### Check the exact model geometry
+
+```bash
+python -m aslm.v12_config --preset 2b
+```
+
+### Prepare the native tokenizer and corpus
+
+```bash
+python -u -m aslm.v12_data --source wikitext103 \
+  --vocab-size 65536 --tokenizer-docs 200000 \
+  --context 256 --tokens 10000000 --output data/aslm-native-2b
+```
+
+This is a pilot corpus, not enough to pretrain a useful 2B language model.
+For substantially larger pretraining, use `--train-file path/to/train.txt`
+(or several text files); the tokenizer is trained from the training split
+only. Use legally accessible, deduplicated and filtered data; hold out
+independent validation data separately. Prepared windows and tokenizer
+are checksummed. No data are automatically repeated. The 2B preset
+requires the actual tokenizer vocabulary to reach 65,536 entries.
+
+### Run a full-shape distributed pilot
+
+Requires PyTorch with FSDP2 (tested APIs target recent PyTorch 2.x),
+transformers, datasets and tokenizers. The launcher waits for all eight
+GPU slots using existing cooperative GPU locks. No running external
+processes are terminated.
+
+```bash
+python -u scripts/launch_v12.py --gpus auto --world-size 8 -- \
+  --preset 2b --data data/aslm-native-2b --device cuda \
+  --precision bfloat16 --micro-batch 1 --accumulation 4 \
+  --tokens 131072 --save-every 16 --log-every 1 \
+  --output logs/aslm-native-2b-pilot
+```
+
+FSDP2 shards parameters, gradients, and AdamW optimizer states; each
+block is a sharding group, with activation recomputation enabled.
+At 2B parameters, unsharded FP32 parameters, gradients, and two Adam
+moments require approximately 32 GB (decimal) before activations.
+Eight-way sharding reduces the ideal persistent-state total to about
+4 GB per GPU, excluding communication, full-layer all-gathers, activations
+and allocator overhead. Actual peak CUDA memory is reported per run.
+Full-shape GPU testing is required; the CPU CI tests the tiny geometry.
+
+The pilot uses 8,192 predicted tokens per optimizer step and sixteen
+steps. Training budgets must be divisible by the global step budget.
+Checkpoints contain sharded model and optimizer state plus immutable
+data/tokenizer digests. Each full 2B Adam checkpoint can occupy roughly
+24 GB on disk. Resume with the same world size, tokenizer, data and
+optimization settings but a larger token target:
+
+```bash
+python -u scripts/launch_v12.py --gpus auto --world-size 8 -- \
+  --preset 2b --data data/aslm-native-2b --device cuda \
+  --precision bfloat16 --micro-batch 1 --accumulation 4 \
+  --tokens 1048576 --save-every 128 --log-every 10 \
+  --resume logs/aslm-native-2b-pilot/checkpoint-131072 \
+  --output logs/aslm-native-2b-1m
+```
+
+Consolidate a checkpoint for portable inference or the existing evaluation
+suite (allow ~8 GB for FP32 weights on disk and sufficient CPU memory):
+
+```bash
+python -m aslm.v12_export --checkpoint logs/aslm-native-2b-pilot/checkpoint-131072 \
+  --output logs/aslm-native-2b-portable
+python -m aslm.v11_generate --checkpoint logs/aslm-native-2b-portable \
+  --device cuda:0 --dtype bfloat16 --backend reference --delta-backend torch \
+  --prompt "Artificial intelligence is" --tokens 32
+```
+
+For WikiText-trained checkpoints, use `aslm.v11_benchmark` with
+`--corpus wikitext103 --suite fast50 --limit 50 --windows 50`.
+Treat short-training accuracy as a sanity check, not a measure of a
+converged base model. The same-tokenizer dense control and long-context
+quality/scaling experiments are follow-up research, not demonstrated
+results.
