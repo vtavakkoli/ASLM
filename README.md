@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.9.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v09--hardware-aware-spectral-language-model)
+[![Version](https://img.shields.io/badge/version-0.10.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v010--native-spectral-language-model)
+[![V0.10 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml)
 [![V0.9 integration](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml)
 [![Research](https://img.shields.io/badge/status-research%20prototype-8b5cf6)](https://github.com/vtavakkoli/ASLM)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)](https://www.python.org/)
@@ -25,6 +26,7 @@ ASLM investigates whether useful neural representations can be learned and compu
 | 0.7 | width | Teacher-forced multi-token heads, parallel block verification and cache cropping |
 | 0.8 | [distilled](#v08--activation-aware-distilled-spectral-models) | Pretrained conversion, activation-aware budgets and direct packed tiles |
 | 0.9 | [hardware-aware](#v09--hardware-aware-spectral-language-model) | Structured columns, fused CUDA kernels, progressive tiers and native training |
+| 0.10 | [native spectral](#v010--native-spectral-language-model) | Learned support, compact GEMMs, native token-budget training, parameter-matched controls and CPU/CUDA comparison |
 
 V0.6 and V0.7 are execution options over the trained architecture, not separate pretrained checkpoints. All variants train from scratch with the same corpus and objective; optional auxiliary prediction can be disabled with `--mtp-weight 0`.
 
@@ -508,3 +510,131 @@ ZIP="logs/ASLM-V09-Results-$(date +%Y%m%d-%H%M%S).zip"
 zip -j "$ZIP" logs/aslm-v09-screen/*.json
 echo "$ZIP"
 ```
+
+
+## V0.10 — Native Spectral Language Model
+
+**Research objective:** train compact spectral parameters directly, instead of treating compression of a pretrained teacher as the primary objective. A compact representation alone does not establish lower latency or comparable quality.
+
+| Track | Implemented experiment |
+|---|---|
+| 0.10.0 | Numerical audit of V0.9 fixed/dynamic CUDA budgets versus the packed reference, plus V0.10 FP32/BF16 frozen/tier checks; optional saved V0.9 model |
+| 0.10.1 | From-scratch causal LM training on 5M and 10M predicted WikiText-103 tokens, with exact budget milestones |
+| 0.10.2 | Learned ordered support via straight-through masked softmax; fixed-support ablation at the same coefficient budget |
+| 0.10.3 | Dense baseline matched in total trainable parameters (within 1%) by adjusting FFN width; full-width dense baseline also retained |
+| 0.10.4 | Compact regular GEMM using selected input-frequency columns and output transform folded into the compact weight; PyTorch CPU/CUDA libraries, no claimed custom tensor-core kernel |
+| 0.10.5 | BF16 autocast with FP32 optimizer/master parameters; FP32 comparator |
+| 0.10.6 | Six-feature learned request-level half/full budget controller, fit on validation only, with conservative calibration fallback and measured same-checkpoint ablation |
+| 0.10.7 | Two training seeds, paired held-out language/task scores, identical checkpoint CPU/CUDA comparisons and numerical aggregate reports |
+
+### Compact spectral operator
+
+V0.9 selected different input columns within each output tile. V0.10 deliberately
+shares an ordered input-frequency support across **all output rows of a
+projection**. Each 8-input tile retains c = K/8 frequencies. A direct spectral
+parameter matrix has shape m by (n c / 8); learned support adds only n scores.
+Selection is hard in the forward pass with a surrogate gradient in training.
+At evaluation time the support is frozen. For a spatial output the inverse
+output basis is folded into the compact matrix, not expanded into an m by n
+spatial weight. The resulting gather or small batched DCT and regular GEMM
+run on CPU and CUDA. These GEMMs are tensor-core-friendly with BF16 and
+aligned dimensions, but actual tensor-core dispatch and speed must be measured.
+There is no new INT8 or fused custom tensor-core kernel in V0.10.
+
+| Model family | Actual pretrained reference | Native model |
+|---|---|---|
+| Smol | HuggingFaceTB/SmolLM2-135M | Same Llama geometry/tokenizer, random initialization; spectral attention and FFN with native spectral residual coordinates, approximately 81M trainable parameters at K32 (actual count logged) |
+| Qwen | Qwen/Qwen3.5-0.8B | Same text-only hybrid attention/recurrent backbone/tokenizer, random initialization; spectral MLPs only, no Llama-specific residual conversion |
+
+Both pretrained controls use the actual weights, with an additional K32
+MLP-only compact weight conversion; these are distinct from the native
+random-init experiments. Qwen matching targets its own compact parameter
+count, not 81M. Five to ten million tokens are exploratory pretraining budgets,
+not a replication of either source model's original training.
+
+### Run experiments
+
+Use Python 3.10+ and a recent Transformers release that supports Qwen3.5
+text-only CausalLM (Transformers 5.2 or newer; use the tested current release).
+Install dependencies into the chosen environment:
+
+```bash
+python -m pip install -e '.[v10]'
+# CUDA numerical audit additionally needs matching Triton and CUDA PyTorch.
+```
+
+Quick synthetic pipeline check on both architectures, with CPU and GPU
+evaluation. This uses tiny random-init configurations, not the full models:
+
+```bash
+python -u scripts/launch_v10.py --campaign smoke --gpus auto \
+  --models smol qwen --variants native-learned dense-matched \
+  --eval-dtypes float32 bfloat16 --cpu-threads 8 \
+  --output-dir logs/aslm-v10-smoke
+```
+
+For actual pretrained models (50 examples per suite, K32, same precision on
+both devices):
+
+```bash
+python -u scripts/launch_v10.py --campaign pretrained --gpus auto \
+  --models smol qwen --suite fast50 --limit 50 \
+  --eval-dtypes float32 bfloat16 --cpu-threads 1 4 16 \
+  --output-dir logs/aslm-v10-pretrained
+```
+
+Full native experiment, including 5M and 10M checkpoint milestones. Each model
+has four variants and two seeds (16 independent training runs). Training uses
+identical token budgets, data order, optimizer settings and precision within
+each family. Checkpoints are frozen and evaluated separately on GPU and CPU:
+
+```bash
+python -u scripts/launch_v10.py --campaign full --gpus auto \
+  --models smol qwen --seeds 42 43 --train-tokens 5000000 10000000 \
+  --precision bfloat16 --eval-dtypes bfloat16 --cpu-threads 8 \
+  --suite all --limit 50 --folds 1 \
+  --output-dir logs/aslm-v10-full
+```
+
+GPU jobs use only visible, requested, idle cards and cooperative locks.
+CPU timing jobs are serialized after GPU jobs to avoid competing benchmarks;
+choose CPU thread counts appropriate to the allocation. Use
+`--gpus none` for CPU-only runs, `--skip-cpu` for GPU-only runs,
+`--include-pretrained` to append the pretrained controls, and
+`--v09-checkpoint PATH` to audit actual prior packed V0.9 weights. The full
+campaign stores both 5M and 10M FP32 checkpoints for every training run; plan
+for tens of GB of disk and substantially more time than a smoke test.
+
+The controller sees only prompt embeddings, predicts a half/full ceiling
+once per request, and falls back to full budget if calibration fails.
+Its quality tolerance is empirical validation NLL, not a proof of exact
+greedy generation. The evaluation reports full-cap vs controlled accuracy,
+held-out NLL/PPL, exact sequence agreement, tier use and measured speed
+including controller and tier-cache changes.
+
+```bash
+watch -n 15 python scripts/summarize_v10.py logs/aslm-v10-full
+python scripts/summarize_v10.py logs/aslm-v10-full \
+  --output logs/aslm-v10-full/aggregate.json
+```
+
+Use a confirmation fold not used for model selection. WikiText held-out
+windows, ARC-Easy and HellaSwag samples differ between folds (FastEval-50
+is fixed). The summary pairs model family, training protocol, actual token
+count, seed, evaluation inputs and precision. It reports per-device spectral
+speedups vs both dense controls, CPU/GPU speed ratio for identical
+checkpoints, task score and PPL differences, and mean/stdev across seeds.
+CUDA allocated peak decode memory and CPU process high-water RSS have
+different accounting boundaries and must not be interpreted as directly
+comparable measures of memory.
+
+```bash
+# Numerical reports only; raw logs/checkpoints can contain local paths.
+ZIP="logs/ASLM-V010-Results-$(date +%Y%m%d-%H%M%S).zip"
+zip -j "$ZIP" logs/aslm-v10-full/*.json
+echo "$ZIP"
+```
+
+CPU smoke tests validate numerical/parity and integration behavior only,
+not full-corpus quality, CUDA correctness, or acceleration. All speed or
+quality claims require the corresponding completed numerical reports.
