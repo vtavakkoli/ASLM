@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.10.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v010--native-spectral-language-model)
+[![Version](https://img.shields.io/badge/version-0.11.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v011--delta-spectral-hybrid-and-execution-optimization)
+[![V0.11 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml)
 [![V0.10 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml)
 [![V0.9 integration](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml)
 [![Research](https://img.shields.io/badge/status-research%20prototype-8b5cf6)](https://github.com/vtavakkoli/ASLM)
@@ -27,6 +28,7 @@ ASLM investigates whether useful neural representations can be learned and compu
 | 0.8 | [distilled](#v08--activation-aware-distilled-spectral-models) | Pretrained conversion, activation-aware budgets and direct packed tiles |
 | 0.9 | [hardware-aware](#v09--hardware-aware-spectral-language-model) | Structured columns, fused CUDA kernels, progressive tiers and native training |
 | 0.10 | [native spectral](#v010--native-spectral-language-model) | Learned support, compact GEMMs, native token-budget training, parameter-matched controls and CPU/CUDA comparison |
+| 0.11 | [Delta–Spectral Hybrid](#v011--delta-spectral-hybrid-and-execution-optimization) | Native recurrent delta memory, periodic attention, AVX-512/Triton selected-frequency execution, real INT8 controls |
 
 V0.6 and V0.7 are execution options over the trained architecture, not separate pretrained checkpoints. All variants train from scratch with the same corpus and objective; optional auxiliary prediction can be disabled with `--mtp-weight 0`.
 
@@ -660,3 +662,191 @@ severe quality loss. Model tensor storage fell by approximately 29.5%
 and 17.5%, respectively. Neither result establishes a useful compressed
 language model or a CPU-over-CUDA advantage. Full-size 5M/10M native
 training and CUDA numerical/performance confirmation remain pending.
+
+
+### Native V0.10 result (full-size, two seeds)
+
+All 42 jobs completed, with 870/870 CPU and 1,374/1,374 CUDA packed-layer
+checks passing. Each model trained from random initialization on the same
+5M/10M WikiText-103 predicted tokens. The following are means of seeds
+42 and 43 at the 10M milestone; A30, BF16, fold 1. CPU comparisons use
+eight threads. These results are for the Smol-sized architecture only.
+
+| Architecture | Trainable parameters | Held-out PPL | Three-task mean accuracy | GPU tok/s | CPU tok/s |
+|---|---:|---:|---:|---:|---:|
+| Dense full | 134.52M | 35.25 | 27.00% | 43.81 | 26.92 |
+| Dense matched | 81.43M | 36.54 | 27.00% | 46.50 | 27.60 |
+| Native fixed | 81.43M | 35.35 | 25.33% | 41.44 | 27.41 |
+| Native learned | 81.58M | 43.11 | 23.67% | 41.44 | 27.38 |
+
+At 5M tokens, fixed spectral PPL was 59.30 vs 63.65 matched and 62.01
+full dense. Fixed spectral is the preferred checkpoint for optimization:
+39.46% fewer trainable parameters than full dense, almost identical
+held-out PPL, but a small task accuracy gap and no robust acceleration.
+Its mean 10M training duration was 42.6 minutes vs 23.0 matched dense.
+The learned budget controller correctly disabled reduced tiers in every
+calibration job. Native training solves the previous conversion-induced
+perplexity collapse, but the small data budget and single evaluation fold
+do not establish general language quality equivalence.
+
+## V0.11 — Delta-Spectral Hybrid and Execution Optimization
+
+**Two independent experiments, not one confounded comparison.**
+
+- **V0.11-Opt** reuses the already trained V0.10 fixed-spectral checkpoint,
+  with the original frozen compact GEMM as reference. No retraining or
+  frequency reselection is allowed in this experiment.
+- **ASLM-Delta** is a new native causal LM with rank-reduced spectral delta
+  memory in most blocks and periodic global causal attention. Its hybrid
+  structure is inspired by the general linear-attention/softmax-attention
+  design family; it is not a Qwen checkpoint or a reproduction of Qwen's
+  implementation. Train it from random initialization.
+
+```mermaid
+flowchart TD
+    A["Token embedding in spectral coordinates"] --> B["Spectral residual + RMS normalization"]
+    B --> C{"Periodic global layer?"}
+    C -->|No| D["Compact q, k, v spectral projections"]
+    D --> E["Rank-r gated delta memory"]
+    E --> F["Spectral output projection"]
+    C -->|Yes| G["Compact spatial q, k, v + RoPE"]
+    G --> H["Global causal grouped-query SDPA"]
+    H --> F
+    F --> I["Residual and compact spectral SwiGLU"]
+    I --> J{"More blocks?"}
+    J -->|Yes| B
+    J -->|No| K["RMSNorm + tied vocabulary head"]
+```
+
+### Delta-state mathematics
+
+For each recurrent head, retain a small FP32 state S of shape r by r.
+The query and key are normalized in the native frequency coordinates.
+For decay lambda and update gate beta in (0,1):
+
+```text
+S_pre = lambda_t S_(t-1)
+e_t   = v_t - k_t^T S_pre
+S_t   = S_pre + beta_t k_t e_t^T
+y_t   = q_t^T S_t
+```
+
+Training solves an algebraically equivalent causal unit-lower-triangular
+system in chunks (default 32) rather than launching a Python loop over
+individual tokens. Decode uses a single state update, optionally one
+fused Triton kernel per recurrent layer, and caches no historical K/V
+for recurrent layers. Periodic global attention still has a growing KV
+cache. ASLM-Delta's recurrent rank and fixed K support are configurable.
+Fixed support is initialized once and the *retained coefficients* learn
+directly. The selected-input transform is used during training as well,
+without computing the discarded DCT frequencies. No dense spatial weight
+is reconstructed. The same geometry has full and parameter-matched dense
+hybrid controls, with fixed token budget, seed, optimizer and data.
+
+### V0.11 execution roadmap
+
+| Track | Implemented mechanism |
+|---|---|
+| 0.11.0 | Separate warm per-layer select/GEMM/total timing at 1, 32, 128 tokens |
+| 0.11.1 | One selected-frequency DCT/gather operation, not a full DCT then selection |
+| 0.11.2 | Runtime-dispatched C++ AVX-512 FP32 selected DCT/gather; BF16 storage/load and FP32 accumulation; portable scalar fallback |
+| 0.11.3 | Matched FP32/BF16 CPU thread sweeps |
+| 0.11.4 | Actual per-channel CPU dynamic INT8 and CUDA integer GEMM with per-row scales and dynamic activation quantization; dense controls quantize the same eligible projections |
+| 0.11.5 | Triton selected DCT/gather + compact GEMM; experimental single-token fused projection; fused delta-state decode |
+| 0.11.6 | Same-checkpoint pairwise quality/exactness gates, disjoint confirmation fold and two-seed speed confirmation |
+
+The native CPU input kernel is serial within a projection; PyTorch GEMM
+uses the selected thread count. AVX-512 is runtime detected, not assumed.
+CPU BF16 is storage with FP32 transform accumulation, not a claim of
+BF16 matrix instructions. Native CPU compilation requires a C++17
+compiler (default g++). CUDA requires a compatible Triton and CUDA
+PyTorch. Actual INT8 inference is performed by CPU quantized linear or
+CUDA torch._int_mm, not a dequantized float GEMM; embeddings, output head
+and non-projection layers remain in the requested dtype. The CPU
+quantized pack is opaque: report logical quantized payload separately
+from measured process RSS. CUDA INT8 pads activation dimensions when
+required, and includes padding cost in measured throughput.
+
+The fused CUDA projection is a single-token experimental kernel; prefill
+uses selected DCT/gather plus compact GEMM. All throughput must be
+measured—neither fused execution nor recurrent memory guarantees a
+speedup. The numerical audit tests finite INT8 output, not exact INT8
+equivalence. The independent speed gate requires two matched seeds and
+a confirmation fold, per-seed acceleration, stable repeats, and quality
+criteria: unquantized execution must match sampled greedy sequence hashes
+and stay within 1% PPL and 1 percentage point task accuracy; INT8 permits
+up to 5% PPL increase and 2 points accuracy loss (not exact generation).
+These are explicitly predeclared research pilot tolerances.
+
+### Run V0.11-Opt without retraining
+
+Use a completed V0.10 native run containing native-fixed, dense-matched
+and dense-full checkpoints at the chosen milestone.
+
+```bash
+python -u scripts/launch_v11.py --campaign optimize-screen \
+  --source-run logs/aslm-v10-native \
+  --gpus auto --cpu-threads 1 4 8 16 \
+  --eval-dtypes float32 bfloat16 --output-dir logs/aslm-v11-screen
+```
+
+The screen profiles the fixed model and benchmarks matched dense controls
+on identical samples; choose the CPU thread count, precision and candidate
+backend based on screen results. For an independent confirmation with
+two seeds, use fresh fold 2 (FastEval-50 itself is fixed):
+
+```bash
+python -u scripts/launch_v11.py --campaign optimize-confirm \
+  --source-run logs/aslm-v10-native \
+  --gpus auto --seeds 42 43 --cpu-threads 8 \
+  --eval-dtypes bfloat16 --fold 2 --output-dir logs/aslm-v11-confirm
+```
+
+For a narrower confirmation, set --cpu-backends and --gpu-backends
+to reference plus the selected candidate, using the precision and thread
+count fixed from screening. Include reference and int8 on both devices
+for a matched quantization comparison. All GPU workers use visible,
+requested and idle device locks; CPU evaluation is serial.
+
+### Train ASLM-Delta from scratch
+
+```bash
+# Small synthetic integration test (not full-size training).
+python -u scripts/launch_v11.py --campaign delta-smoke --gpus auto \
+  --cpu-threads 4 --output-dir logs/aslm-delta-smoke
+
+# Full research experiment, using Smol-sized geometry and tokenizer.
+python -u scripts/launch_v11.py --campaign delta-full \
+  --model smol --gpus auto --seeds 42 43 \
+  --train-tokens 5000000 10000000 --rank 32 --attention-every 4 \
+  --chunk 32 --k 32 --precision bfloat16 \
+  --cpu-threads 8 --eval-dtypes bfloat16 --output-dir logs/aslm-delta-full
+```
+
+The default full experiment trains six models, three variants times two
+seeds; each has 5M and 10M checkpoints. Use --model qwen for the larger
+geometry/tokenizer experiment (not a pretrained Qwen model). The native
+architecture is intentionally distinct. Its training speed, quality and
+inference speed must be determined experimentally. Use --gpus none for
+CPU-only testing. A direct, explicit CUDA correctness check is
+python -m aslm.v11_audit --device cuda:0 --output logs/v11-cuda-audit.json.
+
+```bash
+watch -n 15 python scripts/summarize_v11.py logs/aslm-delta-full
+python scripts/summarize_v11.py logs/aslm-v11-confirm logs/aslm-delta-full \
+  --output logs/aslm-delta-full/aggregate.json
+```
+
+Comparison requires identical evaluation hashes and training data digest,
+token budgets and precision. The summary distinguishes same-checkpoint
+optimization from architecture comparisons. To sample a trained model:
+
+```bash
+python -m aslm.v11_generate \
+  --checkpoint logs/aslm-delta-full/smol-delta-spectral-k32-seed42-checkpoint-10000000 \
+  --device cpu --dtype float32 --backend cpu-native \
+  --prompt "The future of computing is" --tokens 32
+```
+
+Current V0.11 experiments are research prototypes. No speed or quality
+advantage is claimed until the corresponding full benchmark passes.

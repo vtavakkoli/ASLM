@@ -1,0 +1,44 @@
+name: V0.11 Delta–Spectral and native operators
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/*11*'
+      - 'scripts/*v11.py'
+      - 'tests/test_v11.py'
+      - '.github/workflows/v11-smoke.yml'
+jobs:
+  native-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e . "transformers>=5.2"
+      - name: Native operator and delta recurrence unit tests
+        run: python -m unittest discover -s tests -p test_v11.py -v
+      - name: Delta spectral and matched dense training, reload and evaluation
+        run: |
+          python -u scripts/launch_v11.py --campaign delta-smoke --gpus none --variants delta-spectral delta-dense-matched --cpu-threads 2 --eval-dtypes float32 --cpu-backends reference cpu-native int8 --output-dir logs/v11-delta-ci
+          python scripts/summarize_v11.py logs/v11-delta-ci --output logs/v11-delta-ci/aggregate.json
+      - name: Optimize actual V0.10 native fixed checkpoint
+        run: |
+          python -u -m aslm.v10_train --model smol --variant native-fixed --device cpu --precision float32 --tokens 128 --milestones 64 --context 16 --batch 1 --tiny --corpus synthetic --threads 2 --checkpoint checkpoints/v10-fixed --output logs/v10-train.json
+          for backend in reference cpu-native int8; do
+            python -u -m aslm.v11_benchmark --checkpoint checkpoints/v10-fixed-128 --backend "$backend" --device cpu --dtype float32 --threads 2 --corpus synthetic --suite fast50 --limit 2 --windows 2 --context 16 --prompts 1 --tokens 2 --repeats 1 --fold 1 --profile --output "logs/v11-opt/$backend.json"
+          done
+          python scripts/summarize_v11.py logs/v11-opt --output logs/v11-opt/aggregate.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v11-cpu-numerical-reports
+          path: |
+            logs/v11-delta-ci/*.json
+            logs/v11-opt/*.json
