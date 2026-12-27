@@ -37,7 +37,10 @@ jobs:
           test -f logs/v12-train/checkpoint-64/shards/.metadata
       - name: Resume training and export portable checkpoint
         run: |
-          python -m aslm.v12_train --preset tiny --data logs/v12-data --device cpu --precision float32 --tokens 128 --micro-batch 1 --accumulation 1 --save-every 2 --threads 2 --output logs/v12-resume --resume logs/v12-train/checkpoint-64 --prune-resume-checkpoint
+          python -m torch.distributed.run --standalone --nproc-per-node=1 --log-dir logs/v12-ranks --tee 3 --module aslm.v12_train --preset tiny --data logs/v12-data --device cpu --precision float32 --tokens 128 --micro-batch 1 --accumulation 1 --save-every 2 --threads 2 --output logs/v12-resume --resume logs/v12-train/checkpoint-64 --prune-resume-checkpoint --save-on-resume
+          test -f logs/v12-resume/checkpoint-64/metadata.json
+          test ! -d logs/v12-resume/checkpoint-64/shards
+          test -n "$(find logs/v12-ranks -name stderr.log -print -quit)"
           test ! -d logs/v12-train/checkpoint-64/shards
           test ! -d logs/v12-resume/checkpoint-96/shards
           test -f logs/v12-resume/checkpoint-128/shards/.metadata

@@ -4,10 +4,13 @@ Only ASLM-owned checkpoint directories are modified. A replacement must
 be committed before an older checkpoint's optimizer/weights are removed.
 Metadata and tokenizer files are retained for the research audit trail.
 """
+import errno
 import json
 from pathlib import Path
 import re
 import shutil
+import time
+import warnings
 
 
 CHECKPOINT=re.compile(r"checkpoint-([0-9]+)")
@@ -140,8 +143,23 @@ def cleanup_incomplete(root):
         if n is None or not _safe_dir(stage) or not (stage/MARKER).is_file():continue
         if (stage/"shards"/".metadata").exists() or complete(stage,staged=True) is not None:
             preserved.append(stage);continue
-        shutil.rmtree(stage);removed.append(stage)
-        _write(root/f"checkpoint-{n}-aborted.json",{
-            "status":"aborted-incomplete-save","actual_tokens":n,
-            "reason":"distributed checkpoint metadata was not finalized"})
+        # A network filesystem may briefly retain open files after rank exit.
+        # Retry transient removal failures, and distinguish removal from a
+        # subsequent failure to write a small audit record.
+        for attempt in range(3):
+            try:
+                shutil.rmtree(stage)
+                break
+            except OSError as exc:
+                if not stage.exists():break
+                if attempt==2 or exc.errno not in (errno.ENOENT,errno.ENOTEMPTY,errno.EBUSY,errno.ESTALE):
+                    raise
+                time.sleep(.25*(attempt+1))
+        removed.append(stage)
+        try:
+            _write(root/f"checkpoint-{n}-aborted.json",{
+                "status":"aborted-incomplete-save","actual_tokens":n,
+                "reason":"distributed checkpoint metadata was not finalized"})
+        except OSError as exc:
+            warnings.warn(f"Removed {stage.name}, but audit record write failed: {exc!r}",RuntimeWarning)
     return removed,preserved

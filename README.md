@@ -1,6 +1,6 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.12.1-7c3aed)](https://github.com/vtavakkoli/ASLM#v012--aslm-native-2b)
+[![Version](https://img.shields.io/badge/version-0.12.2-7c3aed)](https://github.com/vtavakkoli/ASLM#v012--aslm-native-2b)
 [![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
 [![V0.11 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml)
 [![V0.10 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml)
@@ -1002,6 +1002,28 @@ No complete checkpoint is removed merely because training failed.
 checkpoint during the save, about 48 GB (decimal) for two 2B Adam states,
 plus other files. The stable checkpoint footprint is about 24 GB. This
 protects the last valid checkpoint; it cannot bypass a filesystem quota.
+
+### V0.12.2: validate destination storage before continuing
+
+Use an authorized, persistent project filesystem with sufficient free
+space **and quota** for two full checkpoints. A filesystem's reported
+free capacity is not proof of available user/project quota. Set the
+training `--output` to an absolute path on that filesystem. Existing
+`--resume` checkpoints may be on a different filesystem.
+
+On a resumed run, add `--save-on-resume` to write a full checkpoint at
+the original token cursor before any optimizer steps. The original
+checkpoint remains recoverable until a strictly newer save commits.
+This is a full-size write, not a cheap probe; choose the destination
+accordingly. A later save still requires room for safe rotation.
+
+The launcher writes persistent rank stdout/stderr and elastic error
+records outside the training output, by default at `OUTPUT.ranks`.
+Use `--rank-log-dir /path/to/unique/rank-logs` **before** the training
+argument separator to keep diagnostics on a separate filesystem.
+Incomplete-save cleanup now prints detailed errors and distinguishes
+removed shards from a failed audit-record write. The original training
+failure cannot be inferred solely from an unsuccessful cleanup.
 
 Consolidate a checkpoint for portable inference or the existing evaluation
 suite (allow ~8 GB for FP32 weights on disk and sufficient CPU memory).

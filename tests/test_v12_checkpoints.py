@@ -1,8 +1,10 @@
 """Filesystem-only checkpoint transaction and retention tests."""
+import errno
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from aslm.v12_checkpoints import begin,commit,complete,prune,cleanup_incomplete
 
 
@@ -69,6 +71,27 @@ class CheckpointTests(unittest.TestCase):
             unrelated=root/"checkpoint-48.incomplete";unrelated.mkdir()
             self.assertEqual(cleanup_incomplete(root),([],[suspect]))
             self.assertTrue(suspect.exists());self.assertTrue(unrelated.exists())
+
+    def test_audit_failure_does_not_hide_completed_cleanup(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);old=save(root,16);stage=begin(root,32)
+            payload(stage,32,finalize=False)
+            with patch("aslm.v12_checkpoints._write",side_effect=OSError(errno.EDQUOT,"quota")):
+                with self.assertWarns(RuntimeWarning):
+                    removed,preserved=cleanup_incomplete(root)
+            self.assertEqual(removed,[stage]);self.assertEqual(preserved,[])
+            self.assertFalse(stage.exists())
+            self.assertTrue(complete(old))
+
+    def test_same_cursor_storage_copy_preserves_source_until_newer(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);a=root/"a";b=root/"b";a.mkdir();b.mkdir()
+            old=save(a,16);copy=save(b,16)
+            self.assertEqual(prune(b,copy,1,resume=old),[])
+            self.assertTrue(complete(old));self.assertTrue(complete(copy))
+            newer=save(b,32)
+            self.assertEqual(set(prune(b,newer,1,resume=old)),{old,copy})
+            self.assertTrue(complete(newer))
 
     def test_interrupted_retirement_is_finished(self):
         with tempfile.TemporaryDirectory() as d:

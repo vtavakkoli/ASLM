@@ -22,6 +22,7 @@ def main():
     p.add_argument("--world-size",type=int,default=8)
     p.add_argument("--wait-seconds",type=int,default=3600)
     p.add_argument("--gpu-memory-limit",type=float,default=512)
+    p.add_argument("--rank-log-dir",help="persistent torchrun per-rank logs; default is OUTPUT.ranks (outside training output)")
     p.add_argument("--dry-run",action="store_true")
     p.add_argument("training_args",nargs=argparse.REMAINDER)
     a=p.parse_args()
@@ -37,6 +38,11 @@ def main():
         elif arg.startswith("--output="):output=Path(arg.split("=",1)[1])
     if output is None:p.error("training arguments must include --output")
     if not output.is_absolute():output=ROOT/output
+    rank_logs=Path(a.rank_log_dir) if a.rank_log_dir else output.with_name(output.name+".ranks")
+    if not rank_logs.is_absolute():rank_logs=ROOT/rank_logs
+    if rank_logs.resolve()==output.resolve() or output.resolve() in rank_logs.resolve().parents:
+        p.error("--rank-log-dir must be outside the new training output directory")
+    if output.exists() or output.is_symlink():p.error("training output already exists; choose a fresh run directory")
     visible=os.environ.get("CUDA_VISIBLE_DEVICES")
     permitted=set(visible.split(",")) if visible is not None else None
     requested=None if a.gpus=="auto" else set(a.gpus.split(","))
@@ -64,10 +70,14 @@ def main():
                     launch_id=uuid4().hex
                     env=dict(os.environ,CUDA_VISIBLE_DEVICES=",".join(u for _,u in chosen),PYTHONUNBUFFERED="1",
                              ASLM_TRAIN_LAUNCH_ID=launch_id)
+                    rank_logs.mkdir(parents=True,exist_ok=False)
+                    print(f"Per-rank logs: {rank_logs}",flush=True)
                     command=[sys.executable,"-m","torch.distributed.run","--standalone",
-                             f"--nproc-per-node={a.world_size}","--module","aslm.v12_train",*args]
+                             f"--nproc-per-node={a.world_size}","--log-dir",str(rank_logs),
+                             "--tee","3","--module","aslm.v12_train",*args]
                     new_output=not output.exists() and not output.is_symlink()
                     rc=subprocess.call(command,cwd=ROOT,env=env)
+                    print(f"Distributed worker exit code: {rc}; per-rank logs: {rank_logs}",flush=True)
                     if rc!=0 and new_output:
                         try:
                             marker=output/".aslm-launch-id"
@@ -75,7 +85,7 @@ def main():
                             removed,preserved=cleanup_incomplete(output)
                             for path in removed:print(f"Removed incomplete save: {path.name}",flush=True)
                             for path in preserved:print(f"Preserved potentially recoverable save: {path.name}",flush=True)
-                        except OSError as exc:print(f"Checkpoint cleanup failed: {type(exc).__name__}",flush=True)
+                        except OSError as exc:print(f"Checkpoint cleanup failed: {exc!r}; errno={exc.errno}",flush=True)
                     return rc
         print(f"Waiting for {a.world_size} idle GPU slots ({len(chosen)} available in last check)",flush=True)
         time.sleep(10)
