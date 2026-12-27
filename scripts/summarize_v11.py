@@ -10,13 +10,18 @@ import statistics as st
 def acc(d):return st.mean(t["accuracy"] for t in d["full"]["tasks"].values())
 
 
+def timing_context(d):
+    m=d.get("measurement_context",{})
+    return (m.get("mode","standard"),m.get("workers",1))
+
+
 def protocol(d):
     e=d["evaluation"];t=d["train_protocol"]
     return (d["model"],d["actual_tokens"],t.get("seed"),d.get("train_data_sha256"),
             tuple(t.get(x) if x!="milestones" else tuple(t.get(x,[])) for x in
                   ("tokens","milestones","context","batch","data_seed","precision","corpus","lr","tiny","k")),
             tuple(e.get(x) for x in ("device","dtype","threads","suite","corpus","limit","windows","context",
-                  "prompts","prompt_tokens","tokens","repeats","eval_seed","fold","test_data_sha256","task_data_sha256")))
+                  "prompts","prompt_tokens","tokens","repeats","eval_seed","fold","test_data_sha256","task_data_sha256")),timing_context(d))
 
 
 def identity(d):
@@ -39,7 +44,8 @@ def metrics(d,b,kind):
             "reference_variant":b["variant"],"reference_backend":identity(b)[2],"reference_delta_backend":identity(b)[3],
             "seed":d["train_protocol"]["seed"],"tokens":d["actual_tokens"],"device":e["device"],"dtype":e["dtype"],
             "threads":e["threads"],"fold":e["fold"],"suite":e["suite"],"limit":e["limit"],
-            "windows":e["windows"],"context":e["context"],"decode_tokens":e["tokens"],
+            "windows":e["windows"],"context":e["context"],"decode_tokens":e["tokens"],"timing_context":timing_context(d)[0],
+            "screen_workers":timing_context(d)[1],
             "speedup":speed,"ppl_ratio":ppl,"accuracy_delta":delta,"exact_decode":exact,"stable":stable,
             "quality_gate":quality,"model_tps":r["tps"],"reference_tps":s["tps"]}
 
@@ -54,6 +60,10 @@ def main():
         if status.exists():
             s=json.loads(status.read_text());c=Counter(j["status"] for j in s["jobs"].values())
             print(f"{root.name}: {s['finished']}/{s['total']} jobs | "+", ".join(f"{k}={v}" for k,v in c.items()))
+            if s.get("cpu_workers",1)>1:
+                running=[j for j in s["jobs"].values() if j["status"]=="running" and j.get("cpu_affinity")]
+                print(f"CPU screening: {len(running)}/{s['cpu_workers']} workers active | "
+                      f"{sum(len(j['cpu_affinity']) for j in running)} pinned physical cores")
             for n,j in s["jobs"].items():
                 if j["status"] in ("failed","blocked"):print(f"{j['status'].upper()} {n}: {j.get('reason','see job log')}")
         for f in sorted(root.glob("*.json")):
@@ -74,7 +84,7 @@ def main():
         e=d["evaluation"];r=d["full"];i=identity(d)
         grouped[protocol(d)][i]=d
         print(f"{d['model']} {i[1]} {i[2]}/{i[3]} {d['actual_tokens']:,} seed={d['train_protocol'].get('seed')} "
-              f"{e['device']}:{e['threads']} {e['dtype']} fold{e['fold']} | {acc(d):.2%} | {r['lm']['perplexity']:.2f} | {r['tps']:.2f}")
+              f"{e['device']}:{e['threads']} {e['dtype']} fold{e['fold']} | {acc(d):.2%} | {r['lm']['perplexity']:.2f} | {r['tps']:.2f}"+(" | parallel screening" if timing_context(d)[0]!="standard" else ""))
     pairs=[]
     for group in grouped.values():
         for i,d in group.items():
@@ -91,7 +101,8 @@ def main():
                 b=group.get(("v10-native","native-fixed","reference","torch"))
                 if b is not None:pairs.append(metrics(d,b,"architecture"))
     keys=("kind","model","architecture","variant","backend","delta_backend","reference_architecture","reference_variant",
-          "reference_backend","reference_delta_backend","tokens","device","dtype","threads","fold","suite","limit","windows","context","decode_tokens")
+          "reference_backend","reference_delta_backend","tokens","device","dtype","threads","fold","suite","limit","windows","context","decode_tokens",
+          "timing_context","screen_workers")
     grouped_pairs=defaultdict(list)
     for x in pairs:grouped_pairs[tuple(x[k] for k in keys)].append(x)
     results=[]
@@ -103,14 +114,15 @@ def main():
         x["all_exact_decode"]=all(r["exact_decode"] for r in rows)
         x["all_quality_pass"]=all(r["quality_gate"] is True for r in rows) if x["kind"]=="same-checkpoint" else None
         x["independent_speedup_confirmed"]=bool(x["kind"]=="same-checkpoint" and n>=2 and x["fold"]>=2 and
-            x["all_quality_pass"] and all(r["speedup"]>1 for r in rows))
+            x["all_quality_pass"] and x["timing_context"]=="standard" and all(r["speedup"]>1 for r in rows))
         x["two_x_confirmed"]=bool(x["independent_speedup_confirmed"] and all(r["speedup"]>=2 for r in rows))
         results.append(x)
         print(f"{x['kind']} {x['variant']} {x['backend']}/{x['delta_backend']} vs "
               f"{x['reference_variant']} {x['reference_backend']}/{x['reference_delta_backend']} | "
               f"{x['tokens']:,} {x['device']}:{x['threads']} {x['dtype']} fold{x['fold']} n={n} | "
               f"{x['speedup_mean']:.3f}x | PPL ratio {x['ppl_ratio_mean']:.3f} | "
-              f"Δacc {x['accuracy_delta_mean']:+.2%} | quality {x['all_quality_pass']} | confirmed {x['independent_speedup_confirmed']}")
+              f"Δacc {x['accuracy_delta_mean']:+.2%} | quality {x['all_quality_pass']} | confirmed {x['independent_speedup_confirmed']}"
+              +(" | parallel screening" if x["timing_context"]!="standard" else ""))
     if a.output:Path(a.output).write_text(json.dumps({"completed_evaluations":len(docs),"pairs":pairs,"aggregation":results},indent=2))
 
 

@@ -6,8 +6,15 @@ on:
       - 'aslm/*11*'
       - 'scripts/*v11.py'
       - 'tests/test_v11.py'
+      - 'tests/test_cpu_schedule_v11.py'
       - '.github/workflows/v11-smoke.yml'
 jobs:
+  cpu-scheduler:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m unittest discover -s tests -p test_cpu_schedule_v11.py -v
+      - run: python scripts/launch_v11.py --campaign delta-smoke --gpus none --cpu-threads 1 --cpu-workers 2 --dry-run
   native-cpu:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -26,7 +33,7 @@ jobs:
         run: python -m unittest discover -s tests -p test_v11.py -v
       - name: Delta spectral and matched dense training, reload and evaluation
         run: |
-          python -u scripts/launch_v11.py --campaign delta-smoke --gpus none --variants delta-spectral delta-dense-matched --cpu-threads 2 --eval-dtypes float32 --cpu-backends reference cpu-native int8 --output-dir logs/v11-delta-ci
+          python -u scripts/launch_v11.py --campaign delta-smoke --gpus none --variants delta-spectral delta-dense-matched --cpu-threads 1 --cpu-workers 2 --eval-dtypes float32 --cpu-backends reference cpu-native int8 --output-dir logs/v11-delta-ci
           python scripts/summarize_v11.py logs/v11-delta-ci --output logs/v11-delta-ci/aggregate.json
       - name: Optimize actual V0.10 native fixed checkpoint
         run: |

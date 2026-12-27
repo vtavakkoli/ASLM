@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from launch import inventory,busy,ROOT
+from cpu_schedule_v11 import discover_topology,parallel_cpu_stage,affinity_command
 
 
 def main():
@@ -30,6 +31,7 @@ def main():
     p.add_argument("--precision",choices=("float32","bfloat16"),default="bfloat16")
     p.add_argument("--eval-dtypes",nargs="+",choices=("float32","bfloat16"))
     p.add_argument("--cpu-threads",type=int,nargs="+");p.add_argument("--gpu-threads",type=int,default=4)
+    p.add_argument("--cpu-workers",type=int,default=1,help="parallel pinned CPU screening workers (screen/smoke only)")
     p.add_argument("--cpu-backends",nargs="+",choices=("reference","cpu-native","int8"))
     p.add_argument("--gpu-backends",nargs="+",choices=("reference","cuda-gather","cuda-fused","int8"))
     p.add_argument("--delta-backends",nargs="+",choices=("torch","triton"),default=["torch","triton"])
@@ -63,6 +65,18 @@ def main():
     for x in (seeds,threads,dtypes,cpu_modes,gpu_modes,a.delta_backends,a.variants):
         if len(set(x))!=len(x):p.error("duplicate experiment dimension")
     if a.gpus=="none" and a.skip_cpu or a.skip_cpu and a.skip_gpu_eval:p.error("no evaluation device")
+    if a.cpu_workers<1:p.error("--cpu-workers must be positive")
+    if a.cpu_workers>1 and (not short or a.skip_cpu):
+        p.error("parallel CPU workers are for screening/smoke only; confirmation runs serially")
+    cpu_nodes=None
+    if a.cpu_workers>1:
+        try:
+            cpu_nodes=discover_topology()
+            if max(threads)>sum(map(len,cpu_nodes.values())):
+                p.error("CPU thread count exceeds accessible physical cores")
+            # Validate the taskset dependency before any work begins.
+            affinity_command([],next(iter(cpu_nodes.values()))[:1])
+        except (RuntimeError,ValueError,OSError) as exc:p.error(str(exc))
     allowed=[]
     if a.gpus!="none":
         visible=os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -132,7 +146,8 @@ def main():
                 if not (cp/"metadata.json").is_file() and not a.dry_run:p.error(f"checkpoint missing: {cp.name}")
                 evals(prefix+f"-{a.checkpoint_tokens}",cp,variant=="native-fixed",audit_deps)
     if a.dry_run:
-        print(json.dumps({"total":len(jobs),"stages":{k:len(v) for k,v in stages.items()}},indent=2));return
+        print(json.dumps({"total":len(jobs),"stages":{k:len(v) for k,v in stages.items()},
+                          "cpu_workers":a.cpu_workers,"cpu_physical_cores_by_node":{k:len(v) for k,v in (cpu_nodes or {}).items()}},indent=2));return
     run.mkdir(parents=True,exist_ok=False)
     guard=threading.Lock();start=time.monotonic()
     def update(name=None,**values):
@@ -140,18 +155,30 @@ def main():
             if name:
                 jobs[name].update(values);print(f"{name}: {jobs[name]['status']}",flush=True)
             data={"campaign":a.campaign,"total":len(jobs),"finished":sum(j["status"] in ("passed","failed","blocked") for j in jobs.values()),
-                  "elapsed_seconds":time.monotonic()-start,
+                  "elapsed_seconds":time.monotonic()-start,"cpu_workers":a.cpu_workers,
+                  "cpu_physical_cores_by_node":{k:len(v) for k,v in (cpu_nodes or {}).items()},
                   "jobs":{n:{k:v for k,v in j.items() if k!="command"} for n,j in jobs.items()}}
             temp=run/"status.tmp";temp.write_text(json.dumps(data,indent=2));temp.replace(run/"status.json")
     update();print(f"Results: {run}\nPlanned jobs: {len(jobs)}; allocated GPU slots: {len(allowed)}",flush=True)
-    def execute(name,uuid=None):
+    def execute(name,uuid=None,cores=None):
         j=jobs[name];tick=time.monotonic()
-        update(name,status="running")
+        update(name,status="running",**({"cpu_affinity":list(cores),"measurement_context":"parallel-cpu-screen"} if cores else {}))
         env=dict(os.environ,CUDA_VISIBLE_DEVICES=uuid or "",PYTHONUNBUFFERED="1",
                  OMP_NUM_THREADS=str(j["threads"]),MKL_NUM_THREADS=str(j["threads"]))
         try:
+            command=j["command"]
+            # Avoid inheriting screening markers into isolated jobs.
+            env.pop("ASLM_CPU_SCREEN_WORKERS",None)
+            if cores:
+                command=affinity_command(command,cores)
+                env["ASLM_CPU_SCREEN_WORKERS"]=str(a.cpu_workers)
+                for key in ("OPENBLAS_NUM_THREADS","BLIS_NUM_THREADS","NUMEXPR_NUM_THREADS","RAYON_NUM_THREADS"):
+                    env[key]=str(j["threads"])
+                env["TOKENIZERS_PARALLELISM"]="false"
+                for key in ("GOMP_CPU_AFFINITY","KMP_AFFINITY","OMP_PLACES","OMP_PROC_BIND"):
+                    env.pop(key,None)
             with (run/(name+".log")).open("w") as log:
-                code=subprocess.run(j["command"],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT).returncode
+                code=subprocess.run(command,cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT).returncode
             update(name,status="passed" if code==0 else "failed",exit_code=code,seconds=time.monotonic()-tick)
         except Exception as e:update(name,status="failed",reason=type(e).__name__,seconds=time.monotonic()-tick)
     def ready(name):
@@ -188,7 +215,16 @@ def main():
             if jobs[name]["status"]=="queued":update(name,status="blocked",reason="no idle GPU or dependency before timeout")
     cpu_stage(stages["audit-cpu"]);gpu_stage(stages["audit-gpu"])
     (gpu_stage if allowed else cpu_stage)(stages["train"])
-    gpu_stage(stages["gpu"]);cpu_stage(stages["cpu"])
+    gpu_stage(stages["gpu"])
+    if cpu_nodes:
+        ready_names=[]
+        for name in stages["cpu"]:
+            if ready(name):ready_names.append(name)
+            elif jobs[name]["status"]=="queued":update(name,status="blocked",reason="dependency unavailable")
+        print(f"CPU screening: {a.cpu_workers} concurrent workers, "
+              f"{sum(map(len,cpu_nodes.values()))} available physical cores, {len(cpu_nodes)} NUMA groups",flush=True)
+        parallel_cpu_stage(ready_names,jobs,cpu_nodes,a.cpu_workers,lambda name,cores:execute(name,cores=cores))
+    else:cpu_stage(stages["cpu"])
     print(f"Results: {run}",flush=True)
     if any(j["status"]!="passed" for j in jobs.values()):raise SystemExit(1)
 

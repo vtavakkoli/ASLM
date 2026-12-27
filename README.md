@@ -1,6 +1,6 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.11.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v011--delta-spectral-hybrid-and-execution-optimization)
+[![Version](https://img.shields.io/badge/version-0.11.1-7c3aed)](https://github.com/vtavakkoli/ASLM#v011--delta-spectral-hybrid-and-execution-optimization)
 [![V0.11 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml)
 [![V0.10 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml)
 [![V0.9 integration](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v09-smoke.yml)
@@ -806,7 +806,36 @@ For a narrower confirmation, set --cpu-backends and --gpu-backends
 to reference plus the selected candidate, using the precision and thread
 count fixed from screening. Include reference and int8 on both devices
 for a matched quantization comparison. All GPU workers use visible,
-requested and idle device locks; CPU evaluation is serial.
+requested and idle device locks; CPU evaluation is serial by default.
+
+### V0.11.1 NUMA-aware CPU screening
+
+For initial screening on a multi-socket Linux server, add `--cpu-workers 16`.
+The scheduler detects process affinity and NUMA topology from Linux sysfs,
+selects one logical CPU per physical core (rather than double-counting SMT
+siblings), and uses disjoint CPU sets for concurrently running evaluations.
+It prefers keeping each job inside one NUMA node and uses `taskset` before
+starting the benchmark process. The CPU thread count of each evaluation
+remains unchanged. The CPU audit and CPU training are still serial.
+
+```bash
+python -u scripts/launch_v11.py --campaign optimize-screen \
+  --source-run logs/aslm-v10-native --gpus none \
+  --cpu-threads 1 4 8 16 --cpu-workers 16 \
+  --eval-dtypes float32 bfloat16 --output-dir logs/aslm-v11-cpu-screen
+```
+
+Use `--gpus auto` instead to include GPU evaluations before the CPU stage.
+Add `--dry-run` to validate the local core topology and job count.
+Parallel timings are tagged as screening measurements, never mixed with
+serial measurements or promoted to independent speedup confirmation.
+Confirmation and full multi-seed campaigns require `--cpu-workers 1`.
+Avoid overlapping separate launchers or unrelated workloads: CPU affinity
+does not reserve those cores system-wide, isolate shared memory bandwidth,
+or strictly bind memory allocation to a node. Use isolated confirmation
+for final performance comparisons. Existing running launchers are not
+modified by updating the repository.
+
 
 ### Train ASLM-Delta from scratch
 

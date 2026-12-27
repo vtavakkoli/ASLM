@@ -2,7 +2,9 @@
 import argparse
 import gc
 import json
+import os
 from pathlib import Path
+CPU_AFFINITY_AT_START=len(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else None
 import torch
 from .v10 import freeze10
 from .v10_benchmark import load_checkpoint,evaluate,hardware,tasks_digest
@@ -65,6 +67,13 @@ def main():
             "train_protocol":meta["protocol"],"train_data_sha256":meta["train_data_sha256"],
             "delta_config":meta.get("delta_config"),"recipe":meta.get("recipe"),"backend":a.backend,"delta_backend":a.delta_backend,
             "hardware":hardware(a.device)}
+    # Concurrent screening timings are not independent speed confirmations.
+    parallel_workers=int(os.environ.get("ASLM_CPU_SCREEN_WORKERS","1"))
+    if torch.device(a.device).type=="cpu" and parallel_workers>1:
+        report["measurement_context"]={"mode":"parallel-cpu-screen","workers":parallel_workers,
+                                       "affinity_threads":CPU_AFFINITY_AT_START}
+        if report["measurement_context"]["affinity_threads"]!=a.threads:
+            raise RuntimeError("CPU screening affinity does not match thread budget")
     # Compute only an output digest, never export prompts/outputs or local paths.
     windows=packed_windows(tok,a.corpus,"test",a.windows,a.context,a.eval_seed,skip=a.fold*a.windows)
     tasks=prepare_tasks(tok,a.suite,a.limit,a.eval_seed,a.device,max(512,a.context),a.fold)
