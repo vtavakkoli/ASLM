@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.12.2-7c3aed)](https://github.com/vtavakkoli/ASLM#v012--aslm-native-2b)
+[![Version](https://img.shields.io/badge/version-0.13.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v013--gpu-only-quality-first)
+[![V0.13 quality checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml)
 [![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
 [![V0.11 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml)
 [![V0.10 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v10-smoke.yml)
@@ -1044,3 +1045,143 @@ Treat short-training accuracy as a sanity check, not a measure of a
 converged base model. The same-tokenizer dense control and long-context
 quality/scaling experiments are follow-up research, not demonstrated
 results.
+
+
+## V0.13 — GPU-only quality first
+
+V0.13 preserves the native V0.12 architecture and trained weights. It changes
+the research workflow: establish general language-model quality on public
+standard benchmark subsets **before** benchmarking GPU optimization. There
+are no CPU inference benchmarks in this campaign. The earlier custom Fast50
+is not interchangeable with these public benchmark scores.
+
+### Standard Fast-50 screening
+
+| Benchmark | Evaluation |
+| --- | --- |
+| MMLU-Pro | Pinned harness leaderboard multiple-choice task |
+| MMLU-Redux | Pinned harness task; explicit clean Redux 2.0 fallback if absent |
+| C-Eval | Pinned harness validation tasks |
+| SuperGPQA | Public dataset, letter-choice likelihood; repository names its benchmark split train |
+| IFEval | Official harness strict/loose prompt and instruction metrics, short greedy output |
+| MMMLU | Public multilingual dataset, balanced across 14 language configurations |
+
+The harness is pinned to 0.4.11. Each benchmark receives **50 total examples**,
+not 50 for every subject/language. The shared sample manifest includes task
+names, indices, row-content digests and a seed. All models see the same raw
+text and sample IDs, zero shots, BF16 by default, context up to 2048 tokens and
+at most 256 greedy generated tokens. Multiple choice is scored by
+continuation log likelihood. This protocol is deliberately a quick,
+reproducible *screen*, not an official Qwen instruction-mode reproduction:
+different tokenizers, lack of chat templates, limited generation, smaller
+samples and different decoding procedures affect results. User-provided
+published scores are shown separately with `summarize_v13.py --published`.
+For a full-quality claim use larger independent samples and official
+benchmark-specific evaluation protocols.
+
+Optional GPQA, MMLU-ProX and Global PIQA resolve only if vetted harness tasks
+are installed. Thinking-mode, long-context, translation and interactive
+agent benchmarks from the Qwen table are not implemented as fabricated
+multiple-choice proxies. Missing data, unsupported tasks, and failures are
+recorded. In particular, a partial native quality run cannot authorize speed
+optimization. SuperGPQA and MMMLU adapters use the public benchmark datasets
+with explicit letter scoring. The Redux fallback uses
+`fxmarty/mmlu-redux-2.0-ok` (only clean annotated items), recorded as such in
+the manifest; do not compare it directly with official full Redux numbers.
+
+### 1. Quality campaign on idle GPUs
+
+Use your existing CUDA-enabled Python environment. Install the optional
+benchmark dependencies without downloading a second copy of PyTorch if the
+installed version satisfies the requirements. Large HF model caches can
+consume substantial disk space; check your project quota first.
+
+```bash
+python -m pip install --no-cache-dir -e '.[v13]'
+python -m nltk.downloader punkt_tab
+python -u scripts/launch_v13.py --campaign quality \
+  --checkpoint logs/native-portable-bf16 \
+  --models Qwen/Qwen3.5-2B Qwen/Qwen3.5-0.8B \
+  --gpus auto --dtype bfloat16 --limit 50 --seed 2027 \
+  --output-dir logs/aslm-v13-quality
+```
+
+Add `Qwen/Qwen3-1.7B Qwen/Qwen3-4B-Instruct-2507` to the model list to
+evaluate all four reference models. Or use `--models` with no arguments
+to evaluate only the native checkpoint. No duplicate checkpoint is written.
+The launcher uses cooperative idle-GPU locks and respects visible devices.
+
+```bash
+python scripts/summarize_v13.py logs/aslm-v13-quality --published
+```
+
+### 2. Optimize only the evaluated checkpoint
+
+| Stage | Implementation |
+| --- | --- |
+| V0.13.0 | Separate end-to-end CUDA profiler; synchronized warmup and timed repeats |
+| V0.13.1 | Experimental static KV/delta CUDA Graph single-token decode |
+| V0.13.2 | Prepacked native spectral gather and compact matrix-vector/GEMM |
+| V0.13.3 | Grouped batched QKV, KV and gate/up projections with separate supports |
+| V0.13.4 | Existing native Triton delta recurrence, independently screened |
+| V0.13.5 | Native compact INT8 arithmetic through the existing integer GEMM path |
+| V0.13.6 | Matched standard benchmark metrics, per-question regression checks, deterministic token digests and independent confirmation |
+| V0.13.7 | GPU-only measurements; no CPU benchmarking |
+
+The grouped and packed implementations retain the trained supports. The
+graph uses static masked KV buffers and fixed recurrent buffers. It is an
+experimental engine and may fail capture, exactness or speed gates. INT8
+is an approximate arithmetic candidate, not assumed exact. Profiling is
+outside the measured repeat timing. The optimization launcher screens each
+candidate on the identical quality manifest first, then measures throughput
+only for passing candidates on the GPU used for the reference measurement.
+
+```bash
+python -u scripts/launch_v13.py --campaign optimize \
+  --checkpoint logs/native-portable-bf16 \
+  --quality-run logs/aslm-v13-quality \
+  --gpus auto --dtype bfloat16 --tokens 128 --repeats 3 \
+  --output-dir logs/aslm-v13-optimize
+python scripts/summarize_v13.py logs/aslm-v13-optimize
+```
+
+The quality gate refuses incomplete/mismatched samples, truncation,
+metric regressions and per-question correctness regression. Exact decode
+digests and at least three stable repeats are separately required for an
+engine to be eligible for confirmation. No acceleration is claimed solely
+because a kernel exists.
+
+### 3. Independent confirmation
+
+Use a distinct seed and new held-out sample manifest, and a distinct
+decode prompt set. The example uses the packed engine; replace it with a
+candidate that earned `confirmable=True` in the first screen.
+
+```bash
+python -u scripts/launch_v13.py --campaign quality \
+  --checkpoint logs/native-portable-bf16 --models \
+  --gpus auto --dtype bfloat16 --limit 50 --seed 2028 \
+  --output-dir logs/aslm-v13-quality-confirm
+python -u scripts/launch_v13.py --campaign optimize \
+  --checkpoint logs/native-portable-bf16 \
+  --quality-run logs/aslm-v13-quality-confirm --engines packed \
+  --prompt-set confirmation --seed 2028 --gpus auto --dtype bfloat16 \
+  --tokens 128 --repeats 3 --output-dir logs/aslm-v13-optimize-confirm
+python scripts/confirm_v13.py logs/aslm-v13-optimize logs/aslm-v13-optimize-confirm \
+  --engine packed --output logs/aslm-v13-confirmation.json
+```
+
+The result is a two-screen, finite-sample GPU speed confirmation, not evidence
+of equivalence to a commercially pretrained model or a guarantee on every
+GPU. Quality at 1M training tokens is expected to be far below pretrained
+2B controls. Continue the existing native training checkpoint on an
+adequate, clean training corpus before drawing architectural quality
+conclusions. This version does not automatically start expensive retraining,
+delete existing checkpoints, or assert GPU gains before measured results.
+
+### Tests
+
+`python -m unittest discover -s tests -p 'test_v13*.py' -v`
+includes deterministic protocol checks, tiny numerical parity checks,
+offline harness integration and an optional CUDA Graph correctness check.
+CPU-only CI exercises numerical correctness, not CPU throughput.

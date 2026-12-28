@@ -160,8 +160,9 @@ class DeltaMixer(nn.Module):
 
     def forward(self,x,cache=None):
         b,t,_=x.shape
-        def heads(p):return p(x).reshape(b,t,self.h,self.r).transpose(1,2)
-        q,k,v=heads(self.q_proj),heads(self.k_proj),heads(self.v_proj)
+        def heads(y):return y.reshape(b,t,self.h,self.r).transpose(1,2)
+        q,k,v=map(heads,self.qkv_group(x) if hasattr(self,"qkv_group") else
+                  (self.q_proj(x),self.k_proj(x),self.v_proj(x)))
         q=F.normalize(q.float(),dim=-1,eps=1e-6)
         k=F.normalize(k.float(),dim=-1,eps=1e-6)
         beta,decay=self.gates(x).reshape(b,t,2,self.h).float().unbind(2)
@@ -196,9 +197,10 @@ class GlobalMixer(nn.Module):
 
     def forward(self,x,cache=None,position=0):
         b,t,_=x.shape
-        def heads(p,h):return p(x).reshape(b,t,h,self.r).transpose(1,2)
-        q=self.rope(heads(self.q_proj,self.h),position)
-        k=self.rope(heads(self.k_proj,self.kvh),position);v=heads(self.v_proj,self.kvh)
+        def heads(y,h):return y.reshape(b,t,h,self.r).transpose(1,2)
+        q=self.rope(heads(self.q_proj(x),self.h),position)
+        k,v=self.kv_group(x) if hasattr(self,"kv_group") else (self.k_proj(x),self.v_proj(x))
+        k=self.rope(heads(k,self.kvh),position);v=heads(v,self.kvh)
         if cache is not None:k=torch.cat((cache[0],k),-2);v=torch.cat((cache[1],v),-2)
         total=k.shape[-2]
         kq=k.repeat_interleave(self.h//self.kvh,dim=1);vq=v.repeat_interleave(self.h//self.kvh,dim=1)
@@ -225,7 +227,8 @@ class Block(nn.Module):
         v,state=self.mixer(norm,cache,position) if self.global_attention else self.mixer(norm,cache)
         x=x+v
         z=self.norm2(x)
-        return x+self.mlp.down_proj(F.silu(self.mlp.gate_proj(z))*self.mlp.up_proj(z)),state
+        gate,up=self.mlp.gate_up_group(z) if hasattr(self.mlp,"gate_up_group") else (self.mlp.gate_proj(z),self.mlp.up_proj(z))
+        return x+self.mlp.down_proj(F.silu(gate)*up),state
 
 
 @dataclass
