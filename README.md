@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.13.1-7c3aed)](https://github.com/vtavakkoli/ASLM#v013--gpu-only-quality-first)
+[![Version](https://img.shields.io/badge/version-0.14.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v014--progressive-spectral-replacement)
+[![V0.14 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml)
 [![V0.13 quality checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml)
 [![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
 [![V0.11 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml)
@@ -1214,3 +1215,67 @@ GPU class and per-example sample coverage before retaining completed
 benchmark rows. It reruns incomplete rows only (or recomputes if a
 pretrained revision cannot be verified); prior logs are appended, not
 overwritten. No dataset redraw or checkpoint training is involved.
+
+## V0.14 — Progressive spectral replacement
+
+**Experimental Qwen3.5-2B-derived track**, separate from the independently
+trained native ASLM architecture. The original model and native checkpoints
+are unchanged. The pretrained teacher revision, tokenizer, embedding, LM head
+and untouched backbone weights are preserved. The replacement uses per-input
+DCT-block selected coefficients with a compact matrix multiplication; the
+residual stream stays spatial. Native rank-reduced delta memory uses ASLM's
+causal chunk solver with newly distilled spectral QKV/output projections and
+the original causal convolution/gate initialization.
+
+| Stage | Experiment |
+| --- | --- |
+| 0.14.0 | Real CUDA smoke: full-rank FFN, cache, gradient and positionless checks |
+| 0.14.1–2 | Single FFN with teacher activation/output MSE distillation |
+| 0.14.3 | Progressive FFN coverage: 1, 4, 8, 24 layers |
+| 0.14.4 | Native delta recurrence: single mixer, then remaining 17 |
+| 0.14.5 | Teacher soft-logit KL + next-token CE; last accepted layer by default |
+| 0.14.6 | No-RoPE ablation (causality, convolution and recurrence remain) |
+| 0.14.7 | Independent six-benchmark Fast-50, held-out LM, synchronized GPU decode |
+
+One-command gated experiment (existing Python environment with V0.13
+dependencies; install V0.14 extras only if necessary). The launcher waits for
+one idle permitted physical GPU, runs the actual 2B smoke, and automatically
+continues only when the smoke succeeds. Training groups are tried with K6/8,
+then higher retention as necessary, rolling back rejected changes. Full-rank
+FFN conversion is a compatibility control, not compression. The default
+validation gate is at most 10% relative held-out perplexity increase and a
+numerical cached-vs-uncached logit audit. Rejected branches are marked as such;
+the highest passing candidate, not an unverified 24-layer conversion, is
+evaluated independently. The final per-benchmark quality margin is 4 percentage
+points; Fast-50 cannot establish statistical equivalence.
+
+```bash
+python -u scripts/launch_v14.py --gpus auto -- \
+    --model Qwen/Qwen3.5-2B --dtype bfloat16
+```
+
+Use `--smoke-only` after the separator to stop after numerical smoke, or
+`--exclude-manifest path/to/previous/manifest.json` to enforce non-overlap with a
+previous six-benchmark Fast-50 manifest. Inspect progress:
+
+```bash
+python scripts/summarize_v14.py "$(cat logs/v14-latest.txt)"
+```
+
+The training data use WikiText103 train; validation and independent LM
+evaluation use distinct validation/test splits. Standard evaluation uses the
+same six benchmark tasks and raw non-thinking protocol as V0.13; these subsets
+are not comparable to published full-suite Qwen scores. Candidate and teacher
+share exactly the same evaluation manifest. The positionless model is a separate
+ablation, not promoted automatically. GPU decoding is greedy, synchronized,
+fixed-length, with repeat stability and a cache audit; numerical parity does
+not imply exact agreement with the teacher. Both model instances reside on the
+same GPU during distillation and evaluation, so absolute allocator peak includes
+both. Only a final compact replacement patch is saved; no original weights or
+optimizer checkpoints are duplicated. Load it against the pinned teacher
+revision via `aslm.v14_campaign.load_patch`. No quality or speed result is
+claimed before the GPU campaign completes.
+
+The CI workflow runs numerical unit tests (not CPU throughput tests) with a
+tiny Qwen3.5 configuration and Transformers 5.2.0. Actual full-size CUDA
+results must be measured independently.

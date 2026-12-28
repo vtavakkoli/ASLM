@@ -177,7 +177,7 @@ def summarize_harness(result,selection):
     return weighted_metrics(scores),leafs
 
 
-def evaluate(a):
+def evaluate(a, *, loaded=None):
     import torch
     import lm_eval
     from lm_eval.tasks import TaskManager
@@ -186,7 +186,7 @@ def evaluate(a):
     if a.max_context<=a.max_gen:raise ValueError("max-context must exceed max-gen")
     torch.set_num_threads(a.threads);torch.manual_seed(manifest["seed"])
     dtype=getattr(torch,a.dtype)
-    model,tok,identity=load_model(a.checkpoint,a.model,a.device,dtype)
+    model,tok,identity=loaded if loaded is not None else load_model(a.checkpoint,a.model,a.device,dtype)
     if a.engine!="reference" and not identity["native"]:raise ValueError("native optimization requires native checkpoint")
     changes=apply_engine(model,a.engine)
     graph=GraphDecoder(model,a.max_context) if a.engine=="graph" else None
