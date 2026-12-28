@@ -96,11 +96,21 @@ def relative_gate(base,now,ratio):
     return math.isfinite(now["nll"]) and math.isfinite(base["nll"]) and now["nll"]-base["nll"] <= math.log(ratio)
 
 
+def _finite(value):
+    return value if math.isfinite(value) else None
+
+
+def _relative_rms(ref,got):
+    ref,got=ref.float(),got.float()
+    return float((got-ref).square().mean().sqrt()/ref.square().mean().sqrt().clamp_min(1e-6))
+
+
 @torch.no_grad()
 def cache_audit(model,windows,device,dtype):
-    """Forced-token full versus cached next-token logits, separate cache per prompt."""
+    """Fixed numerical gate; report every failing token and preserve diagnostics."""
     checks=[]
-    for w in windows[:2]:
+    limit=.025 if dtype==torch.bfloat16 else .003
+    for wi,w in enumerate(windows[:2]):
         x=w[:,:min(12,w.shape[1]-1)].to(device)
         prefix=x[:,:-4]
         out=logits(model,prefix,1,use_cache=True)
@@ -110,18 +120,55 @@ def cache_audit(model,windows,device,dtype):
             ref=logits(model,x[:,:t+1],1).logits.float()
             got=out.logits.float()
             error=(got-ref).abs()
-            rms=float(error.square().mean().sqrt()/ref.square().mean().sqrt().clamp_min(1e-6))
+            rms=_relative_rms(ref,got)
             top=ref.topk(2,dim=-1).values
             same=bool(torch.equal(ref.argmax(-1),got.argmax(-1)))
             margin=float((top[...,0]-top[...,1]).min())
-            # BF16 kernels may change a near-tied argmax. Explicitly report this;
-            # only numerical parity with a bounded near-tie is accepted.
-            limit=.025 if dtype==torch.bfloat16 else .003
-            passed=math.isfinite(rms) and rms<=limit and (same or margin<=2*float(error.max()))
-            checks.append({"rms_relative":rms,"max_abs":float(error.max()),"top1_equal":same,
-                "reference_margin":margin,"passed":passed})
-    return {"passed":all(c["passed"] for c in checks),"all_top1_equal":all(c["top1_equal"] for c in checks),
+            maximum=float(error.max())
+            finite=math.isfinite(rms) and math.isfinite(maximum) and math.isfinite(margin)
+            passed=finite and rms<=limit and (same or margin<=2*maximum)
+            checks.append({"window":wi,"position":t,"prefix_tokens":prefix.shape[1],
+                "rms_relative":_finite(rms),"max_abs":_finite(maximum),"top1_equal":same,
+                "reference_margin":_finite(margin),"reference_top1":int(ref.argmax(-1).item()),
+                "cached_top1":int(got.argmax(-1).item()),"passed":passed})
+    failures=[c for c in checks if not c["passed"]]
+    report={"passed":not failures,"all_top1_equal":all(c["top1_equal"] for c in checks),
+        "rms_limit":limit,"failed_checks":len(failures),"total_checks":len(checks),
+        "max_relative_rms":max((c["rms_relative"] for c in checks if c["rms_relative"] is not None),default=None),
         "checks":checks}
+    print(f"Cache audit: {len(checks)-len(failures)}/{len(checks)} passed; max relative RMS={report['max_relative_rms']} (limit {limit})",flush=True)
+    if failures:print(f"First cache failure: {failures[0]}",flush=True)
+    return report
+
+
+@torch.no_grad()
+def trace_cache_failure(model,windows,device,audit):
+    """Locate where divergence grows; no model alteration or gate override."""
+    first=next((c for c in audit["checks"] if not c["passed"]),None)
+    if first is None:return []
+    x=windows[first["window"]][:,:first["position"]+1].to(device)
+    prefix=first["prefix_tokens"];t=first["position"]
+    modules=[(f"layer-{i}",layer) for i,layer in enumerate(backbone(model).layers)]
+    modules.extend((f"layer-{i}-{name}",m) for i,name,m in replaced(model))
+    current={};hooks=[]
+    def hook(name):
+        def save(_m,_args,out):
+            val=out[0] if isinstance(out,tuple) else out
+            if torch.is_tensor(val):current[name]=val[:,-1].detach().float().clone()
+        return save
+    try:
+        for name,m in modules:hooks.append(m.register_forward_hook(hook(name)))
+        logits(model,x,1)
+        ref=dict(current);current.clear()
+        out=logits(model,x[:,:prefix],1,use_cache=True)
+        for i in range(prefix,t+1):
+            current.clear();out=logits(model,x[:,i:i+1],1,out.past_key_values,True)
+        rows=[{"module":name,"rms_relative":_finite(_relative_rms(ref[name],current[name])),
+               "max_abs":_finite(float((ref[name]-current[name]).abs().max()))}
+              for name,_ in modules if name in ref and name in current]
+        return rows
+    finally:
+        for h in hooks:h.remove()
 
 
 def capture(teacher,layer,name,window,device):
@@ -139,15 +186,15 @@ def capture(teacher,layer,name,window,device):
     return pair[0]
 
 
-def construct(old,name,k,rank):
-    return SpectralMLP(old,k) if name=="mlp" else NativeDeltaSpectral(old,k,rank)
+def construct(old,name,k,rank,precision="native"):
+    return SpectralMLP(old,k,precision) if name=="mlp" else NativeDeltaSpectral(old,k,rank,precision)
 
 
-def train_local(teacher,student,index,name,windows,a,steps,*,k=None,rank=None):
+def train_local(teacher,student,index,name,windows,a,steps,*,k=None,rank=None,precision=None):
     layer=backbone(student).layers[index]
     old=getattr(layer,name)
     ref=getattr(backbone(teacher).layers[index],name)
-    candidate=construct(ref,name,k or a.k,rank or a.rank)
+    candidate=construct(ref,name,k or a.k,rank or a.rank,precision or a.selected_precision)
     if not steps:
         setattr(layer,name,freeze(candidate));return old,{"steps":0}
     candidate.float().requires_grad_(True).train()
@@ -215,38 +262,67 @@ def smoke(teacher,student,tok,rec,a):
     words=["Artificial intelligence is a rapidly developing field. Researchers study language models and their behaviour.",
            "The mathematical model describes a sequence of observations and explains the relationship between variables."]
     windows=[torch.tensor([tok.encode(w*4,add_special_tokens=False)[:33]]) for w in words]
-    report={}
-    report["teacher_cache"]=cache_audit(teacher,windows,a.device,a.torch_dtype)
-    if not report["teacher_cache"]["passed"]:raise RuntimeError("teacher cache numerical audit failed")
-    i=0
-    old=backbone(student).layers[i].mlp
-    full=construct(old,"mlp",8,a.rank)
-    x,y=capture(teacher,i,"mlp",windows[0],a.device)
-    with torch.no_grad():
-        pred=full(x.float() if a.torch_dtype==torch.float32 else x)
-        err=float((pred.float()-y.float()).square().mean().sqrt()/y.float().square().mean().sqrt().clamp_min(1e-8))
-    del full
-    report["full_rank_mlp_relative_rms"]=err
-    if not math.isfinite(err) or err>(.035 if a.torch_dtype==torch.bfloat16 else .003):
-        raise RuntimeError(f"full-rank spectral MLP audit failed: {err}")
-    # Re-enable gradients only inside the local/distillation checks.
-    with torch.enable_grad():
-        old1,report["ffn_backward"]=train_local(teacher,student,i,"mlp",windows,a,1)
-        old2,report["delta_backward"]=train_local(teacher,student,rec[0],"linear_attn",windows,a,1)
-        _,report["logit_backward"]=train_logits(teacher,student,windows,a,1)
-    report["candidate_cache"]=cache_audit(student,windows,a.device,a.torch_dtype)
-    if not report["candidate_cache"]["passed"]:raise RuntimeError("replacement cache audit failed")
-    base=backbone(student);rot=base.rotary_emb
+    report={"status":"running","attempts":[]}
+    def persist():write_json(a.output/"smoke.json",report)
     try:
-        base.rotary_emb=IdentityRotary(rot)
-        report["positionless_cache"]=cache_audit(student,windows,a.device,a.torch_dtype)
-        if not report["positionless_cache"]["passed"]:raise RuntimeError("positionless cache audit failed")
-    finally:
-        base.rotary_emb=rot
-        setattr(base.layers[i],"mlp",old1)
-        setattr(base.layers[rec[0]],"linear_attn",old2)
-    report["status"]="passed"
-    return report
+        report["teacher_cache"]=cache_audit(teacher,windows,a.device,a.torch_dtype)
+        persist()
+        if not report["teacher_cache"]["passed"]:raise RuntimeError("teacher cache numerical audit failed")
+        i=0;base=backbone(student);rot=base.rotary_emb
+        old1=base.layers[i].mlp;old2=base.layers[rec[0]].linear_attn
+        full=construct(old1,"mlp",8,a.rank,"native")
+        x,y=capture(teacher,i,"mlp",windows[0],a.device)
+        pred=full(x.float() if a.torch_dtype==torch.float32 else x)
+        err=_relative_rms(y,pred)
+        del full,x,y,pred
+        report["full_rank_mlp_relative_rms"]=_finite(err);persist()
+        if not math.isfinite(err) or err>(.035 if a.torch_dtype==torch.bfloat16 else .003):
+            raise RuntimeError(f"full-rank spectral MLP audit failed: {err}")
+        max_rank=min(old2.head_k_dim,old2.head_v_dim)
+        modes=["native","fp32"] if a.operator_precision=="auto" and a.torch_dtype==torch.bfloat16 else [
+            "native" if a.operator_precision=="auto" else a.operator_precision]
+        # First reproduce requested geometry, then a conservative compatibility
+        # configuration. Stage gates still start at the requested K/rank.
+        settings=list(dict.fromkeys([(p,a.k,a.rank) for p in modes]+[(p,8,max_rank) for p in modes[::-1]]))
+        for precision,k,rank in settings:
+            a.selected_precision=precision
+            attempt={"precision":precision,"k":k,"rank":rank,"status":"running"}
+            report["attempts"].append(attempt);persist()
+            print(f"Smoke candidate: precision={precision} K={k}/8 rank={rank}",flush=True)
+            try:
+                with torch.enable_grad():
+                    _,attempt["ffn_backward"]=train_local(teacher,student,i,"mlp",windows,a,1,k=k,rank=rank)
+                    _,attempt["delta_backward"]=train_local(teacher,student,rec[0],"linear_attn",windows,a,1,k=k,rank=rank)
+                    rollback,attempt["logit_backward"]=train_logits(teacher,student,windows,a,1)
+                    del rollback
+                audit=cache_audit(student,windows,a.device,a.torch_dtype)
+                attempt["candidate_cache"]=audit;persist()
+                if not audit["passed"]:
+                    attempt["layer_trace"]=trace_cache_failure(student,windows,a.device,audit)
+                    attempt["status"]="rejected";persist()
+                    continue
+                base.rotary_emb=IdentityRotary(rot)
+                pa=cache_audit(student,windows,a.device,a.torch_dtype)
+                attempt["positionless_cache"]=pa;persist()
+                if not pa["passed"]:
+                    attempt["positionless_layer_trace"]=trace_cache_failure(student,windows,a.device,pa)
+                    attempt["positionless_status"]="rejected";persist()
+                else:attempt["positionless_status"]="passed"
+                # RoPE removal is an optional ablation, independently gated.
+                # Failure does not invalidate the with-RoPE model.
+                attempt["status"]="passed";report["status"]="passed"
+                report["candidate_cache"]=audit;report["positionless_cache"]=pa
+                report["selected_precision"]=precision;report["smoke_geometry"]={"k":k,"rank":rank}
+                persist();return report
+            finally:
+                base.rotary_emb=rot
+                setattr(base.layers[i],"mlp",old1)
+                setattr(base.layers[rec[0]],"linear_attn",old2)
+                gc.collect()
+                if torch.cuda.is_available():torch.cuda.empty_cache()
+        raise RuntimeError("replacement cache audit failed for all precision/geometry attempts; see smoke.json")
+    except BaseException as e:
+        report["status"]="failed";report["error"]=repr(e);persist();raise
 
 
 @torch.no_grad()
@@ -281,7 +357,7 @@ def save_patch(student,meta,path):
     entries=[]
     for i,name,m in replaced(student):
         entries.append({"layer":i,"name":name,"k":m.gate_proj.k if name=="mlp" else m.qkv.k,
-                        "rank":getattr(m,"rank",None),"state":{k:v.detach().cpu() for k,v in m.state_dict().items()}})
+                        "rank":getattr(m,"rank",None),"precision":m.precision,"state":{k:v.detach().cpu() for k,v in m.state_dict().items()}})
     tmp=path.with_suffix(".tmp")
     estimated=sum(v.numel()*v.element_size() for e in entries for v in e["state"].values())
     if shutil.disk_usage(path.parent).free<estimated+64*1024**2:
@@ -299,7 +375,7 @@ def load_patch(model,path,revision):
         raise ValueError("patch format or pinned teacher revision mismatch")
     for e in patch["entries"]:
         layer=backbone(model).layers[e["layer"]]
-        m=construct(getattr(layer,e["name"]),e["name"],e["k"],e["rank"] or 64)
+        m=construct(getattr(layer,e["name"]),e["name"],e["k"],e["rank"] or 64,e.get("precision","native"))
         m.load_state_dict(e["state"],strict=True)
         setattr(layer,e["name"],freeze(m))
     return model
@@ -336,7 +412,8 @@ def campaign(a):
     a.torch_dtype=getattr(torch,a.dtype)
     torch.manual_seed(a.seed);torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32=False
-    status={"version":"0.14.1","status":"running","stage":"load","stages":{}}
+    torch.backends.cudnn.allow_tf32=False
+    status={"version":"0.14.2","status":"running","stage":"load","stages":{}}
     def update(stage,state,**data):
         status["stage"]=stage;status["stages"][stage]={"status":state,**data}
         write_json(a.output/"status.json",status);print(stage,state, data if state!="passed" else "",flush=True)
@@ -346,7 +423,7 @@ def campaign(a):
         status["teacher"]=meta
         report=smoke(teacher,student,tok,rec,a)
         write_json(a.output/"smoke.json",report)
-        update("smoke","passed",report="smoke.json")
+        update("smoke","passed",report="smoke.json",precision=a.selected_precision,geometry=report["smoke_geometry"])
         gc.collect();torch.cuda.empty_cache()
         if a.smoke_only:
             status["status"]="passed";write_json(a.output/"status.json",status);return
@@ -377,10 +454,19 @@ def campaign(a):
                     backups.append((i,old));logs.append({"layer":i,**m})
                 metric=heldout(student,val,a.device,a.keep)
                 audit=cache_audit(student,val,a.device,a.torch_dtype)
+                precision=a.selected_precision
+                if not audit["passed"] and a.operator_precision=="auto" and precision=="native" and a.torch_dtype==torch.bfloat16:
+                    # Re-evaluate the exact trained weights with FP32 arithmetic.
+                    # Both quality and cache tests must pass in the chosen mode.
+                    attempts.append({"k":k,"rank":rank,"precision":precision,"metric":metric,"cache":audit,"training":logs,"passed":False})
+                    precision="fp32"
+                    for i in indices:getattr(backbone(student).layers[i],attr).precision=precision
+                    metric=heldout(student,val,a.device,a.keep)
+                    audit=cache_audit(student,val,a.device,a.torch_dtype)
                 passed=relative_gate(baseline,metric,a.max_ppl_ratio) and audit["passed"]
-                attempts.append({"k":k,"rank":rank,"metric":metric,"cache":audit,"training":logs,"passed":passed})
+                attempts.append({"k":k,"rank":rank,"precision":precision,"metric":metric,"cache":audit,"training":logs,"passed":passed})
                 if passed:
-                    update(name,"passed",layers=indices,k=k,rank=rank,metric=metric,cache=audit,attempts=attempts)
+                    update(name,"passed",layers=indices,k=k,rank=rank,precision=precision,metric=metric,cache=audit,attempts=attempts)
                     gc.collect();torch.cuda.empty_cache()
                     return True
                 for i,old in backups:setattr(backbone(student).layers[i],attr,old)
@@ -414,7 +500,7 @@ def campaign(a):
             del rollback
         else:update("logit-kd","blocked",reason="no accepted replacement")
         model_changes=[{"layer":i,"operator":name,"k":m.gate_proj.k if name=="mlp" else m.qkv.k,
-                        "rank":getattr(m,"rank",None)} for i,name,m in replaced(student)]
+                        "rank":getattr(m,"rank",None),"precision":m.precision} for i,name,m in replaced(student)]
         status["accepted_replacements"]=model_changes
         status["candidate_parameters"]=sum(p.numel() for p in student.parameters())
         update("save","running")
@@ -485,6 +571,7 @@ def main():
     p.add_argument("--output",required=True);p.add_argument("--smoke-only",action="store_true")
     p.add_argument("--exclude-manifest");p.add_argument("--seed",type=int,default=42)
     p.add_argument("--k",type=int,default=6);p.add_argument("--rank",type=int,default=64)
+    p.add_argument("--operator-precision",choices=["auto","native","fp32"],default="auto")
     p.add_argument("--context",type=int,default=128);p.add_argument("--keep",type=int,default=16)
     p.add_argument("--train-windows",type=int,default=256);p.add_argument("--screen-windows",type=int,default=16)
     p.add_argument("--confirm-windows",type=int,default=50)

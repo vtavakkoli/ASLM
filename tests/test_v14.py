@@ -1,9 +1,14 @@
 import unittest
 from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import copy
+import json
 import torch
 from torch import nn
 from aslm.v14_ops import SpectralLinear,SpectralMLP,NativeDeltaSpectral,IdentityRotary
-from aslm.v14_campaign import relative_gate
+from aslm.v14_campaign import relative_gate,cache_audit,smoke,construct
 
 class TestV14(unittest.TestCase):
     def setUp(self):
@@ -109,7 +114,7 @@ class TestV14(unittest.TestCase):
                 *(m(x[:,i:i+1],cache=cache) for i in range(4,9))],dim=1)
             torch.testing.assert_close(m(x),got,rtol=2e-4,atol=1e-5)
 
-    def test_real_qwen_tiny(self):
+    def _qwen_tiny(self):
         from transformers import Qwen3_5ForCausalLM,Qwen3_5TextConfig
         cfg=Qwen3_5TextConfig(vocab_size=128,hidden_size=32,intermediate_size=64,
             num_hidden_layers=2,num_attention_heads=2,num_key_value_heads=1,head_dim=16,
@@ -117,7 +122,10 @@ class TestV14(unittest.TestCase):
             linear_value_head_dim=16,linear_conv_kernel_dim=4,
             layer_types=["linear_attention","full_attention"],
             rope_parameters={"rope_type":"default","rope_theta":10000.0,"partial_rotary_factor":.5,"mrope_section":[2,1,1]})
-        model=Qwen3_5ForCausalLM(cfg).eval()
+        return Qwen3_5ForCausalLM(cfg).eval()
+
+    def test_real_qwen_tiny(self):
+        model=self._qwen_tiny()
         model.model.layers[0].mlp=SpectralMLP(model.model.layers[0].mlp,6)
         model.model.layers[0].linear_attn=NativeDeltaSpectral(model.model.layers[0].linear_attn,6,8)
         x=torch.randint(0,128,(1,8))
@@ -129,6 +137,59 @@ class TestV14(unittest.TestCase):
                 for i in range(5,8):
                     out=model(input_ids=x[:,i:i+1],past_key_values=out.past_key_values,use_cache=True)
                     torch.testing.assert_close(out.logits[:,-1],ref[:,i],rtol=4e-4,atol=3e-5)
+
+    def test_bf16_fp32_operator_cache(self):
+        # The reference mode must preserve BF16 storage and residual dtype
+        # while doing projection, convolution and delta-state math in FP32.
+        m=self._delta().bfloat16()
+        m.precision="fp32"
+        x=torch.randn(1,11,32).bfloat16()
+        full=m(x)
+        cache=SimpleNamespace(conv_states=[None],recurrent_states=[None])
+        cached=torch.cat([m(x[:,:3],cache=cache),*(m(x[:,i:i+1],cache=cache) for i in range(3,11))],1)
+        self.assertEqual(full.dtype,torch.bfloat16)
+        self.assertEqual(m.qkv.weight.dtype,torch.bfloat16)
+        self.assertEqual(cache.conv_states[0].dtype,torch.float32)
+        self.assertEqual(cache.recurrent_states[0].dtype,torch.float32)
+        torch.testing.assert_close(full.float(),cached.float(),rtol=.009,atol=.0002)
+        full.float().square().mean().backward()
+        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters()))
+        model=self._qwen_tiny().bfloat16()
+        layer=model.model.layers[0]
+        layer.mlp=SpectralMLP(layer.mlp,6,"fp32")
+        layer.linear_attn=NativeDeltaSpectral(layer.linear_attn,6,8,"fp32")
+        windows=[torch.randint(0,128,(1,17)),torch.randint(0,128,(1,17))]
+        result=cache_audit(model,windows,"cpu",torch.bfloat16)
+        self.assertTrue(result["passed"],result)
+        self.assertEqual(result["total_checks"],10)
+
+    def test_smoke_retry_and_diagnostics(self):
+        # Force the native cache audit to fail; verify retry, unchanged gate,
+        # diagnostics written to disk, and restoration of the original model.
+        teacher=self._qwen_tiny().bfloat16()
+        student=copy.deepcopy(teacher)
+        original=(student.model.layers[0].mlp,student.model.layers[0].linear_attn)
+        tok=SimpleNamespace(encode=lambda *args,**kwargs:list(range(1,34)))
+        with TemporaryDirectory() as output:
+            a=SimpleNamespace(output=Path(output),device="cpu",torch_dtype=torch.bfloat16,
+                rank=8,k=6,operator_precision="auto")
+            good={"passed":True,"checks":[]}
+            failed={"passed":False,"checks":[{"passed":False,"rms_relative":.08}]}
+            def replace_module(teacher,student,index,name,windows,a,steps,*,k,rank):
+                layer=student.model.layers[index];old=getattr(layer,name)
+                setattr(layer,name,construct(old,name,k,rank,a.selected_precision))
+                return old,{"steps":steps}
+            with patch("aslm.v14_campaign.cache_audit",side_effect=[good,failed,good,good]), \
+                 patch("aslm.v14_campaign.trace_cache_failure",return_value=[{"module":"layer-0","rms_relative":.08}]), \
+                 patch("aslm.v14_campaign.train_local",side_effect=replace_module), \
+                 patch("aslm.v14_campaign.train_logits",return_value=([],{"steps":1})):
+                report=smoke(teacher,student,tok,[0],a)
+            self.assertEqual(report["selected_precision"],"fp32")
+            self.assertEqual([x["status"] for x in report["attempts"]],["rejected","passed"])
+            saved=json.loads((a.output/"smoke.json").read_text())
+            self.assertEqual(saved["attempts"][0]["layer_trace"][0]["module"],"layer-0")
+            self.assertIs(student.model.layers[0].mlp,original[0])
+            self.assertIs(student.model.layers[0].linear_attn,original[1])
 
     def test_gate(self):
         self.assertTrue(relative_gate({"nll":3.},{"nll":3.05},1.1))

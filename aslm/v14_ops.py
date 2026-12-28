@@ -45,14 +45,21 @@ class SpectralLinear(nn.Module):
 
 
 class SpectralMLP(nn.Module):
-    def __init__(self,old,k):
+    def __init__(self,old,k,precision="native"):
         super().__init__()
+        self.precision=precision
         self.gate_proj=SpectralLinear.from_linear(old.gate_proj,k)
         self.up_proj=SpectralLinear.from_linear(old.up_proj,k)
         self.down_proj=SpectralLinear.from_linear(old.down_proj,k)
         self.act_fn=old.act_fn
 
     def forward(self,x):
+        if self.precision=="fp32":
+            # Keep compact weights in model dtype; compute the entire replacement
+            # in FP32, with only one cast at the residual-stream boundary.
+            with torch.autocast(device_type=x.device.type,enabled=False):
+                z=x.float()
+                return self.down_proj(self.act_fn(self.gate_proj(z))*self.up_proj(z)).to(x.dtype)
         return self.down_proj(self.act_fn(self.gate_proj(x))*self.up_proj(x))
 
 
@@ -131,8 +138,9 @@ class NativeDeltaSpectral(nn.Module):
     Legacy, scalar and dictionary-based DynamicCache linear layer APIs are supported.
     Greedy decoding only; cache rollback/speculative and beam paths not certified.
     """
-    def __init__(self,old,k=6,rank=64):
+    def __init__(self,old,k=6,rank=64,precision="native"):
         super().__init__()
+        self.precision=precision
         self.layer_idx=old.layer_idx
         self.h=old.num_v_heads
         hk=old.num_k_heads
@@ -165,6 +173,12 @@ class NativeDeltaSpectral(nn.Module):
         self.eps=float(old.layer_norm_epsilon)
 
     def forward(self,hidden_states,cache_params=None,cache_position=None,attention_mask=None,cache=None,**kwargs):
+        if self.precision=="fp32":
+            with torch.autocast(device_type=hidden_states.device.type,enabled=False):
+                return self._forward(hidden_states.float(),cache_params,cache_position,attention_mask,cache).to(hidden_states.dtype)
+        return self._forward(hidden_states,cache_params,cache_position,attention_mask,cache)
+
+    def _forward(self,hidden_states,cache_params=None,cache_position=None,attention_mask=None,cache=None):
         if cache is not None and cache_params is not None:
             raise ValueError("ambiguous recurrent cache")
         cache=cache if cache is not None else cache_params

@@ -1,6 +1,6 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.14.1-7c3aed)](https://github.com/vtavakkoli/ASLM#v014--progressive-spectral-replacement)
+[![Version](https://img.shields.io/badge/version-0.14.2-7c3aed)](https://github.com/vtavakkoli/ASLM#v014--progressive-spectral-replacement)
 [![V0.14 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml)
 [![V0.13 quality checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml)
 [![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
@@ -1291,3 +1291,21 @@ cache and earlier tensor-based DynamicCache remain supported.
 CI tests all three cache conventions and uses actual tiny Qwen3.5
 models across pinned Transformers 5.2, 5.8 and 5.20 releases.
 The full-size CUDA smoke continues to gate training.
+
+### V0.14.2 — BF16 cache-parity diagnostics and precision fallback
+
+The full-size CUDA experiment exposed a cached/uncached numerical gate
+failure after successful local and logit distillation. The gate remains
+unchanged (relative logit RMS 0.025 for BF16, 0.003 for FP32, with the
+existing near-tie rule). Smoke now writes `smoke.json` even on failure,
+including token positions, RMS, maximum error and layer-level traces.
+Auto precision mode first tries native precision and then FP32 arithmetic
+inside each replacement (compact weights and residual outputs stay BF16);
+if necessary smoke retries a full-rank compatibility geometry. All
+progressive stages still start at the requested compression geometry,
+with independent quality and cache checks before acceptance. The patch
+records the selected precision per operator. The positionless alternative
+is independently gated and cannot block a valid with-RoPE model.
+FP32 arithmetic may reduce speed and must be benchmarked, not treated
+as acceleration by assumption. Use `--operator-precision native` or
+`--operator-precision fp32` to explicitly choose a mode.
