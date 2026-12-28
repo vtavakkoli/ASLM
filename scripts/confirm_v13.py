@@ -16,6 +16,7 @@ def confirm(a,b,engine):
     for k in ("checkpoint_id","engine","gpu"):
         if x.get(k)!=y.get(k):reasons.append(f"{k} mismatch")
     if not x.get("manifest_id") or x.get("manifest_id")==y.get("manifest_id"):reasons.append("independent quality manifest required")
+    if y.get("excluded_manifest_id")!=x.get("manifest_id"):reasons.append("confirmation manifest must exclude first-screen questions")
     xp,yp=x.get("protocol",{}),y.get("protocol",{})
     if not xp.get("prompts_sha256") or xp.get("prompts_sha256")==yp.get("prompts_sha256"):reasons.append("independent decode prompts required")
     for k in ("dtype","new_tokens","mode"):

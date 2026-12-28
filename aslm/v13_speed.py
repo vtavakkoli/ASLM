@@ -98,7 +98,7 @@ def run(a):
         print(f"Repeat {r+1}/{a.repeats}: {len(inputs)*a.tokens/durations[-1]:.2f} tok/s | ETA {(a.repeats-r-1)*statistics.mean(durations):.0f}s",flush=True)
     med=statistics.median(durations)
     report={"version":VERSION,"status":"completed",**identity,"engine":a.engine,
-            "manifest_id":qr["manifest_id"],"quality_gate":gate,"gpu":hardware(device),
+            "manifest_id":qr["manifest_id"],"excluded_manifest_id":qr.get("excluded_manifest_id"),"quality_gate":gate,"gpu":hardware(device),
             "protocol":{"dtype":a.dtype,"prompts_sha256":digest(prompts),"new_tokens":a.tokens,
                         "prompt_lengths":[x.shape[1] for x in inputs],"mode":"fixed-length cached greedy including prefill",
                         "seed":a.seed},"repeats":a.repeats,"seconds_median":med,

@@ -101,11 +101,16 @@ def doc_hash(task,indices):
     return digest([docs[i] for i in indices])
 
 
-def make_manifest(names,limit,seed,output):
+def make_manifest(names,limit,seed,output,exclude_manifest=None):
     from lm_eval.tasks import TaskManager
     manager=make_manager();version=check_harness()
     results={"format":"aslm-fast-standard-v1","harness":version,
              "limit_per_benchmark":limit,"seed":seed,"benchmarks":{}}
+    excluded=None
+    if exclude_manifest:
+        excluded=json.loads(Path(exclude_manifest).read_text());validate_manifest(excluded)
+        if set(names)!=set(excluded["benchmarks"]):raise ValueError("confirmation benchmark coverage must match")
+        results["excluded_manifest_id"]=excluded["manifest_id"]
     for name in names:
         print(f"Preparing {name}",flush=True)
         try:
@@ -114,9 +119,17 @@ def make_manifest(names,limit,seed,output):
             if not supported or len(supported)!=len(tasks):raise ValueError("unsupported task output type")
             # Refuse tasks requiring unsafe code / external agent execution.
             if any(getattr(t,"UNSAFE_CODE",False) or t.get_config("unsafe_code") for t in tasks.values()):raise ValueError("unsafe task not enabled")
+            exclude={}
+            if excluded:
+                old=excluded["benchmarks"][name]
+                if old["status"]!="ready":raise ValueError("first screen lacks benchmark samples")
+                for k,info in old["leaves"].items():
+                    if k not in tasks or doc_hash(tasks[k],info["indices"])!=info["doc_sha256"]:
+                        raise ValueError(f"first-screen data changed: {k}")
+                    exclude[k]=info["indices"]
             selection=balanced_samples({k:len(t.eval_docs) for k,t in tasks.items()},limit,
-                                       int(digest([seed,name])[:16],16))
-            if not selection:raise ValueError("no evaluation examples")
+                                       int(digest([seed,name])[:16],16),exclude)
+            if not selection or sum(map(len,selection.values()))!=limit:raise ValueError("insufficient distinct evaluation examples for requested limit")
             customs={s["task"]:s for s in specs if isinstance(s,dict)}
             leaves={k:{"spec":customs.get(k,k),"indices":idx,"doc_sha256":doc_hash(tasks[k],idx)}
                     for k,idx in selection.items()}

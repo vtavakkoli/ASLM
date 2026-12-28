@@ -4,7 +4,11 @@ import tempfile
 from pathlib import Path
 import unittest
 import torch
-import lm_eval
+try:
+    import lm_eval
+except ModuleNotFoundError as e:
+    if e.name!="lm_eval":raise
+    raise unittest.SkipTest("optional V0.13 harness not installed; dedicated CI installs it")
 from lm_eval.tasks import TaskManager
 from lm_eval import utils
 from aslm.v13_quality import make_adapter,summarize_harness
@@ -37,7 +41,7 @@ class HarnessTest(unittest.TestCase):
             (root/"task.yaml").write_text(json.dumps(task))
             manager=TaskManager(include_path=d)
             tasks=load_tasks(["aslm_v13_tiny"],manager)
-            selection=index={"aslm_v13_tiny":{"indices":[1,3]}}
+            selection={"aslm_v13_tiny":{"indices":[1,3]}}
             result=lm_eval.simple_evaluate(model=adapter,tasks=list(tasks.values()),samples={"aslm_v13_tiny":[1,3]},
                             num_fewshot=0,task_manager=manager,bootstrap_iters=0,log_samples=True)
             metrics,leaves=summarize_harness(result,selection)

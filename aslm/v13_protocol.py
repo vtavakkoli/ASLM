@@ -49,10 +49,14 @@ def write_json(path,value):
     tmp.replace(path)
 
 
-def balanced_samples(sizes,limit,seed):
+def balanced_samples(sizes,limit,seed,excluded=None):
     """Fixed total across leaf tasks, never limit per leaf. Sample without replacement."""
     if limit<1 or any(n<0 for n in sizes.values()):raise ValueError("invalid sample sizes")
     rng=random.Random(seed)
+    excluded=excluded or {}
+    excluded={k:set(v) for k,v in excluded.items()}
+    available={k:[i for i in range(n) if i not in excluded.get(k,())] for k,n in sizes.items()}
+    sizes={k:len(v) for k,v in available.items()}
     names=sorted(k for k,n in sizes.items() if n)
     counts=defaultdict(int)
     target=min(limit,sum(sizes.values()))
@@ -62,7 +66,7 @@ def balanced_samples(sizes,limit,seed):
         for k in pool:
             if sum(counts.values())==target:break
             counts[k]+=1
-    return {k:sorted(rng.sample(range(sizes[k]),counts[k])) for k in sorted(counts)}
+    return {k:sorted(rng.sample(available[k],counts[k])) for k in sorted(counts)}
 
 
 def checkpoint_fingerprint(folder):

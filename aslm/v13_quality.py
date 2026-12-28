@@ -191,7 +191,7 @@ def evaluate(a):
     adapter=make_adapter(model,tok,a.device,a.max_context,a.max_gen,graph=graph)
     manager=make_manager()
     report={"version":VERSION,"status":"running",**identity,"engine":a.engine,
-            "manifest_id":manifest["manifest_id"],"harness":HARNESS_VERSION,
+            "manifest_id":manifest["manifest_id"],"excluded_manifest_id":manifest.get("excluded_manifest_id"),"harness":HARNESS_VERSION,
             "protocol":{"prompt":"raw shared text, no chat template","shots":a.fewshot,
                 "mode":"raw-prompt greedy, likelihood for multiple choice; no thinking protocol",
                 "max_context":a.max_context,"max_gen":a.max_gen,"dtype":a.dtype,
@@ -241,7 +241,7 @@ def evaluate(a):
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="action",required=True)
     m=sub.add_parser("prepare");m.add_argument("--benchmarks",nargs="+",choices=tuple(CATALOG),default=list(CORE))
-    m.add_argument("--limit",type=int,default=50);m.add_argument("--seed",type=int,default=2027);m.add_argument("--output",required=True)
+    m.add_argument("--exclude-manifest");m.add_argument("--limit",type=int,default=50);m.add_argument("--seed",type=int,default=2027);m.add_argument("--output",required=True)
     e=sub.add_parser("evaluate");src=e.add_mutually_exclusive_group(required=True);src.add_argument("--checkpoint");src.add_argument("--model")
     e.add_argument("--manifest",required=True);e.add_argument("--output",required=True)
     e.add_argument("--device",default="cuda:0");e.add_argument("--dtype",choices=("bfloat16","float32"),default="bfloat16")
@@ -251,7 +251,7 @@ def main():
     a=p.parse_args()
     if a.action=="prepare":
         if a.limit<1 or a.seed<0 or len(set(a.benchmarks))!=len(a.benchmarks):p.error("invalid sample selection")
-        manifest=make_manifest(a.benchmarks,a.limit,a.seed,a.output);validate_manifest(manifest);return 0
+        manifest=make_manifest(a.benchmarks,a.limit,a.seed,a.output,a.exclude_manifest);validate_manifest(manifest);return 0
     if min(a.max_context,a.max_gen,a.threads)<1 or a.fewshot!=0 or not a.device.startswith("cuda"):p.error("GPU only; invalid evaluation settings")
     return evaluate(a)
 

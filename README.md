@@ -1161,6 +1161,7 @@ candidate that earned `confirmable=True` in the first screen.
 python -u scripts/launch_v13.py --campaign quality \
   --checkpoint logs/native-portable-bf16 --models \
   --gpus auto --dtype bfloat16 --limit 50 --seed 2028 \
+  --exclude-manifest logs/aslm-v13-quality/manifest.json \
   --output-dir logs/aslm-v13-quality-confirm
 python -u scripts/launch_v13.py --campaign optimize \
   --checkpoint logs/native-portable-bf16 \

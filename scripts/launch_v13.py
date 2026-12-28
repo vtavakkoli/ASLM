@@ -25,7 +25,7 @@ def main():
     p.add_argument("--checkpoint",required=True)
     p.add_argument("--models",nargs="*",default=list(QWEN_MODELS[2:]),help="HF models; empty list runs native only")
     p.add_argument("--benchmarks",nargs="+",default=list(CORE))
-    p.add_argument("--manifest");p.add_argument("--quality-run")
+    p.add_argument("--manifest");p.add_argument("--exclude-manifest");p.add_argument("--quality-run")
     p.add_argument("--engines",nargs="+",choices=ENGINES,default=list(ENGINES))
     p.add_argument("--limit",type=int,default=50);p.add_argument("--seed",type=int,default=2027)
     p.add_argument("--dtype",choices=("bfloat16","float32"),default="bfloat16")
@@ -57,6 +57,7 @@ def main():
         with (run/"prepare.log").open("w") as f:
             cmd=common+["aslm.v13_quality","prepare","--benchmarks",*a.benchmarks,
                         "--limit",str(a.limit),"--seed",str(a.seed),"--output",str(manifest)]
+            if a.exclude_manifest:cmd+=["--exclude-manifest",str(Path(a.exclude_manifest).resolve())]
             print("Preparing shared sample manifest",flush=True)
             rc=subprocess.run(cmd,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT).returncode
         if rc:raise SystemExit("Manifest preparation failed; see prepare.log")
