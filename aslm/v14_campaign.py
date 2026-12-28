@@ -336,7 +336,7 @@ def campaign(a):
     a.torch_dtype=getattr(torch,a.dtype)
     torch.manual_seed(a.seed);torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32=False
-    status={"version":"0.14.0","status":"running","stage":"load","stages":{}}
+    status={"version":"0.14.1","status":"running","stage":"load","stages":{}}
     def update(stage,state,**data):
         status["stage"]=stage;status["stages"][stage]={"status":state,**data}
         write_json(a.output/"status.json",status);print(stage,state, data if state!="passed" else "",flush=True)

@@ -1,5 +1,6 @@
 """Qwen-compatible progressive spectral operators; native ASLM stays unchanged."""
 import math
+from collections.abc import Mapping
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -66,12 +67,68 @@ class IdentityRotary(nn.Module):
         return torch.ones_like(cos),torch.zeros_like(sin)
 
 
+def _read_delta_cache(cache,idx):
+    """Return (recurrent tensor, convolution tensor, API layout).
+
+    Transformers 5.2 stores one pair per layer on the cache; intermediate
+    DynamicCache releases store tensors on each layer; newer releases store
+    dictionaries indexed by state number (Qwen's state index is zero).
+    The state-number and layer-number axes are different.
+    """
+    if cache is None:return None,None,"none"
+    if hasattr(cache,"get_recurrent_state") and hasattr(cache,"get_conv_state"):
+        layer=cache.layers[idx] if hasattr(cache,"layers") else None
+        if layer is not None and getattr(layer,"record_past",False):
+            raise RuntimeError("V14 supports ordinary greedy cache, not rollback recording")
+        return cache.get_recurrent_state(idx),cache.get_conv_state(idx),"multi"
+    if hasattr(cache,"recurrent_states") and hasattr(cache,"conv_states"):
+        return cache.recurrent_states[idx],cache.conv_states[idx],"legacy"
+    if not hasattr(cache,"layers"):
+        raise RuntimeError("Unsupported Qwen linear cache API")
+    layer=cache.layers[idx]
+    if getattr(layer,"record_past",False):
+        raise RuntimeError("V14 supports ordinary greedy cache, not rollback recording")
+    recurrent=getattr(layer,"recurrent_states",None)
+    conv=getattr(layer,"conv_states",None)
+    previous=getattr(layer,"has_previous_state",None)
+    if isinstance(recurrent,Mapping) and isinstance(conv,Mapping):
+        if not isinstance(previous,Mapping):
+            raise RuntimeError("unsupported multi-state cache initialization metadata")
+        if not previous.get(0,False):return None,None,"multi"
+        return recurrent.get(0),conv.get(0),"multi"
+    if isinstance(recurrent,Mapping) or isinstance(conv,Mapping):
+        raise RuntimeError("inconsistent recurrent cache state layout")
+    if hasattr(layer,"recurrent_states") and hasattr(layer,"conv_states"):
+        if previous is False:return None,None,"scalar"
+        return recurrent,conv,"scalar"
+    raise RuntimeError("Unsupported Qwen linear cache API")
+
+
+def _write_delta_cache(cache,idx,layout,mixed,tail,state,kernel,had_history):
+    if layout=="none":return
+    if layout=="legacy":
+        cache.conv_states[idx]=tail
+        cache.recurrent_states[idx]=state
+    elif layout=="multi":
+        # Multi-state DynamicCache expects NEW tokens, and infers no kernel
+        # length from the prompt. Explicit kernel length also handles t < k.
+        cache.update_conv_state(mixed,idx,state_idx=0,conv_kernel_size=kernel)
+        cache.update_recurrent_state(state,idx,state_idx=0)
+    elif layout=="scalar":
+        # Earlier DynamicCache requires the padded/truncated tail on prefill;
+        # subsequent updates consume only the new tokens.
+        cache.update_conv_state(mixed if had_history else tail,idx)
+        cache.update_recurrent_state(state,idx)
+    else:
+        raise RuntimeError(f"Unknown V14 recurrent cache layout {layout}")
+
+
 class NativeDeltaSpectral(nn.Module):
     """Rank-reduced spectral projection + native ASLM delta_scan.
 
     Initialize from a head-wise slice of Qwen projections, causal convolution
     and output gate. Train the replacement, not the original recurrent rule.
-    Legacy Qwen3.5DynamicCache and DynamicCache linear layer APIs are supported.
+    Legacy, scalar and dictionary-based DynamicCache linear layer APIs are supported.
     Greedy decoding only; cache rollback/speculative and beam paths not certified.
     """
     def __init__(self,old,k=6,rank=64):
@@ -118,20 +175,16 @@ class NativeDeltaSpectral(nn.Module):
                 raise ValueError("unsupported linear padding mask")
             x=x*attention_mask[...,None].to(x.dtype)
         mixed=self.qkv(x).transpose(1,2)
-        state=history=None
-        if cache is not None:
-            if hasattr(cache,"recurrent_states") and hasattr(cache,"conv_states"):
-                state=cache.recurrent_states[self.layer_idx]
-                history=cache.conv_states[self.layer_idx]
-            elif hasattr(cache,"get_recurrent_state") and hasattr(cache,"get_conv_state"):
-                state=cache.get_recurrent_state(self.layer_idx)
-                history=cache.get_conv_state(self.layer_idx)
-            elif hasattr(cache,"layers") and hasattr(cache.layers[self.layer_idx],"recurrent_states"):
-                layer=cache.layers[self.layer_idx]
-                state=layer.recurrent_states
-                history=layer.conv_states
-            else:
-                raise RuntimeError("Unsupported Qwen linear cache API; run GPU smoke with supported Transformers")
+        state,history,layout=_read_delta_cache(cache,self.layer_idx)
+        if (state is None)!=(history is None):
+            raise RuntimeError("incomplete Qwen convolution/recurrent cache pair")
+        if history is not None:
+            if not torch.is_tensor(history) or not torch.is_tensor(state):
+                raise RuntimeError("Qwen cache adapter expected tensors after unwrapping state index zero")
+            if history.shape[:2]!=(b,self.conv_dim) or history.ndim!=3 or history.shape[-1]<self.kernel-1:
+                raise RuntimeError(f"incompatible V14 convolution cache shape: {tuple(history.shape)}")
+            if state.shape!=(b,self.h,self.rank,self.rank):
+                raise RuntimeError(f"incompatible V14 recurrent cache shape: {tuple(state.shape)}")
         if history is None:
             context=F.pad(mixed,(self.kernel-1,0))
         else:
@@ -157,16 +210,7 @@ class NativeDeltaSpectral(nn.Module):
         y,new_state=delta_scan(q,key,v,beta,decay,state,self.chunk)
         if cache is not None:
             tail=F.pad(context,(max(0,self.kernel-context.shape[-1]),0))[...,-self.kernel:].contiguous()
-            if hasattr(cache,"recurrent_states") and hasattr(cache,"conv_states"):
-                cache.conv_states[self.layer_idx]=tail
-                cache.recurrent_states[self.layer_idx]=new_state
-            elif hasattr(cache,"get_conv_state"):
-                # New API consumes new tokens, not the already concatenated history.
-                cache.update_conv_state(mixed,self.layer_idx,conv_kernel_size=self.kernel)
-                cache.update_recurrent_state(new_state,self.layer_idx)
-            else:
-                cache.update_conv_state(tail,self.layer_idx)
-                cache.update_recurrent_state(new_state,self.layer_idx)
+            _write_delta_cache(cache,self.layer_idx,layout,mixed,tail,new_state,self.kernel,history is not None)
         y=y*torch.rsqrt(y.square().mean(-1,keepdim=True)+self.eps)*self.norm_weight.float()
         y=y.transpose(1,2).reshape(b,t,self.d)*F.silu(self.z(x).float())
         return self.out(y.to(x.dtype))

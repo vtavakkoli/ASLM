@@ -26,14 +26,17 @@ class TestV14(unittest.TestCase):
         torch.testing.assert_close(SpectralMLP(old,8)(x),old.down_proj(old.act_fn(old.gate_proj(x))*old.up_proj(x)),
                                    rtol=2e-5,atol=2e-6)
 
-    def test_delta_cache(self):
-        old=SimpleNamespace(layer_idx=0,num_v_heads=2,num_k_heads=2,head_k_dim=16,head_v_dim=16,
+    def _delta(self,index=0):
+        old=SimpleNamespace(layer_idx=index,num_v_heads=2,num_k_heads=2,head_k_dim=16,head_v_dim=16,
             key_dim=32,hidden_size=32,conv_kernel_size=4,in_proj_qkv=nn.Linear(32,96,bias=False),
             in_proj_z=nn.Linear(32,32,bias=False),out_proj=nn.Linear(32,32,bias=False),
             conv1d=nn.Conv1d(96,96,4,groups=96,bias=False),in_proj_b=nn.Linear(32,2,bias=False),
             in_proj_a=nn.Linear(32,2,bias=False),dt_bias=nn.Parameter(torch.zeros(2)),
             A_log=nn.Parameter(torch.zeros(2)),norm=nn.LayerNorm(16),layer_norm_epsilon=1e-6)
-        m=NativeDeltaSpectral(old,6,8);x=torch.randn(1,11,32)
+        return NativeDeltaSpectral(old,6,8)
+
+    def test_delta_cache(self):
+        m=self._delta();x=torch.randn(1,11,32)
         full=m(x)
         cache=SimpleNamespace(conv_states=[None],recurrent_states=[None])
         cached=torch.cat([m(x[:,:3],cache_params=cache),*(m(x[:,i:i+1],cache_params=cache) for i in range(3,11))],dim=1)
@@ -41,9 +44,70 @@ class TestV14(unittest.TestCase):
         self.assertEqual(cache.recurrent_states[0].shape,(1,2,8,8))
         full.square().mean().backward()
         self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters()))
-        # Separate cache object cannot inherit memory.
         fresh=SimpleNamespace(conv_states=[None],recurrent_states=[None])
         torch.testing.assert_close(m(x[:,:1],cache_params=fresh),full[:,:1],rtol=2e-4,atol=1e-5)
+
+    def test_dictionary_cache(self):
+        # Transformers 5.14+ uses a per-layer dict keyed by state number.
+        # Deliberately use layer 1 so confusing layer_idx and state_idx fails.
+        class MultiCache:
+            def __init__(self):
+                self.layers=[None,SimpleNamespace(conv_states={0:None},recurrent_states={0:None},
+                    has_previous_state={0:False},record_past=False)]
+                self.calls=[]
+            def update_conv_state(self,new,layer_idx,state_idx=0,conv_kernel_size=None):
+                self.calls.append((layer_idx,state_idx,new.shape[-1],conv_kernel_size))
+                assert layer_idx==1 and state_idx==0 and conv_kernel_size==4
+                l=self.layers[layer_idx]
+                if l.has_previous_state[state_idx]:
+                    new=torch.cat((l.conv_states[state_idx],new),dim=-1)
+                new=torch.nn.functional.pad(new,(max(0,conv_kernel_size-new.shape[-1]),0))
+                l.conv_states[state_idx]=new[...,-conv_kernel_size:].clone()
+                l.has_previous_state[state_idx]=True
+            def update_recurrent_state(self,state,layer_idx,state_idx=0):
+                self.layers[layer_idx].recurrent_states[state_idx]=state.clone()
+        class GetterCache(MultiCache):
+            def get_conv_state(self,idx):
+                l=self.layers[idx]
+                return l.conv_states[0] if l.has_previous_state[0] else None
+            def get_recurrent_state(self,idx):
+                l=self.layers[idx]
+                return l.recurrent_states[0] if l.has_previous_state[0] else None
+        m=self._delta(1);x=torch.randn(1,11,32)
+        with torch.no_grad():
+            full=m(x)
+            for cache_type in (MultiCache,GetterCache):
+                with self.subTest(cache_type=cache_type.__name__):
+                    cache=cache_type()
+                    out=torch.cat([m(x[:,:1],cache=cache),m(x[:,1:5],cache=cache),
+                        *(m(x[:,i:i+1],cache=cache) for i in range(5,11))],dim=1)
+                    torch.testing.assert_close(full,out,rtol=2e-4,atol=1e-5)
+                    self.assertEqual(cache.calls[:2],[(1,0,1,4),(1,0,4,4)])
+                    self.assertEqual(cache.layers[1].recurrent_states[0].shape,(1,2,8,8))
+                    # Reset leaves allocated buffers present but invalid.
+                    cache.layers[1].has_previous_state[0]=False
+                    torch.testing.assert_close(m(x[:,:1],cache=cache),full[:,:1],rtol=2e-4,atol=1e-5)
+
+    def test_scalar_layer_cache(self):
+        class ScalarCache:
+            def __init__(self):
+                self.layers=[SimpleNamespace(conv_states=None,recurrent_states=None,has_previous_state=False)]
+            def update_conv_state(self,new,idx):
+                l=self.layers[idx]
+                if l.has_previous_state:
+                    new=torch.cat((l.conv_states,new),dim=-1)
+                else:
+                    assert new.shape[-1]==4
+                l.conv_states=new[...,-4:].clone()
+                l.has_previous_state=True
+            def update_recurrent_state(self,state,idx):
+                self.layers[idx].recurrent_states=state.clone()
+        m=self._delta();x=torch.randn(1,9,32)
+        with torch.no_grad():
+            cache=ScalarCache()
+            got=torch.cat([m(x[:,:1],cache=cache),m(x[:,1:4],cache=cache),
+                *(m(x[:,i:i+1],cache=cache) for i in range(4,9))],dim=1)
+            torch.testing.assert_close(m(x),got,rtol=2e-4,atol=1e-5)
 
     def test_real_qwen_tiny(self):
         from transformers import Qwen3_5ForCausalLM,Qwen3_5TextConfig

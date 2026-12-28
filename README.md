@@ -1,6 +1,6 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.14.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v014--progressive-spectral-replacement)
+[![Version](https://img.shields.io/badge/version-0.14.1-7c3aed)](https://github.com/vtavakkoli/ASLM#v014--progressive-spectral-replacement)
 [![V0.14 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml)
 [![V0.13 quality checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml)
 [![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
@@ -1279,3 +1279,15 @@ claimed before the GPU campaign completes.
 The CI workflow runs numerical unit tests (not CPU throughput tests) with a
 tiny Qwen3.5 configuration and Transformers 5.2.0. Actual full-size CUDA
 results must be measured independently.
+
+### V0.14.1 — Transformers recurrent-cache compatibility
+
+Qwen3.5's recent Transformers DynamicCache stores each recurrent
+layer's convolution and recurrent tensors in dictionaries keyed by
+state number (Qwen uses state 0). V0.14.1 unwraps both state tensors,
+honours reset flags, and updates the multi-state cache with only
+new tokens and the explicit convolution kernel length. The legacy
+cache and earlier tensor-based DynamicCache remain supported.
+CI tests all three cache conventions and uses actual tiny Qwen3.5
+models across pinned Transformers 5.2, 5.8 and 5.20 releases.
+The full-size CUDA smoke continues to gate training.
