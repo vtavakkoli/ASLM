@@ -36,6 +36,7 @@ def main():
     p.add_argument("--gpus",default="auto");p.add_argument("--max-workers",type=int,default=4)
     p.add_argument("--wait-seconds",type=int,default=3600);p.add_argument("--gpu-memory-limit",type=int,default=512)
     p.add_argument("--output-dir");p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--resume",action="store_true",help="resume a finished quality campaign, retaining valid benchmark reports")
     a=p.parse_args()
     if min(a.limit,a.threads,a.max_workers,a.tokens,a.repeats,a.max_gen,a.wait_seconds)<1 or a.max_context<=a.max_gen or a.fewshot!=0:p.error("invalid counts; initial standard screen is zero-shot")
     checkpoint=Path(a.checkpoint).resolve()
@@ -52,8 +53,25 @@ def main():
     if a.campaign=="optimize":names=["reference"]+a.engines
     if a.dry_run:
         print(json.dumps({"campaign":a.campaign,"jobs":names,"manifest":str(manifest),"gpus":a.gpus,"output":str(run)},indent=2));return 0
-    run.mkdir(parents=True,exist_ok=False)
-    if a.campaign=="quality" and not a.manifest:
+    if a.resume:
+        if a.campaign!="quality" or not a.output_dir or a.manifest or a.exclude_manifest or source:
+            p.error("--resume requires an existing quality --output-dir and its original manifest")
+        if not (run/"status.json").is_file() or not (run/"manifest.json").is_file():p.error("missing existing quality campaign")
+        previous=json.loads((run/"status.json").read_text())
+        if previous.get("campaign")!="quality" or set(previous.get("jobs",{}))!=set(names):p.error("resume the same model list")
+        if any(j["status"] in ("running","queued") for j in previous["jobs"].values()):
+            p.error("original campaign has active/queued jobs; wait for it to finish before resuming")
+        # Require prior reports to use the same evaluation settings. The model
+        # identity and manifest sample IDs are checked again by the evaluator.
+        for n in names:
+            q=run/(n+".json")
+            if q.exists():
+                proto=json.loads(q.read_text())["protocol"]
+                if any(proto[k]!=v for k,v in (("dtype",a.dtype),("shots",a.fewshot),("max_context",a.max_context),("max_gen",a.max_gen))):
+                    p.error("resume requires the original dtype, shots, context and generation budget")
+    else:
+        run.mkdir(parents=True,exist_ok=False)
+    if a.campaign=="quality" and not a.manifest and not a.resume:
         with (run/"prepare.log").open("w") as f:
             cmd=common+["aslm.v13_quality","prepare","--benchmarks",*a.benchmarks,
                         "--limit",str(a.limit),"--seed",str(a.seed),"--output",str(manifest)]
@@ -88,9 +106,11 @@ def main():
             if name is not None:print(name,state[name],flush=True)
     update()
     def quality_cmd(src,engine,out):
-        return common+["aslm.v13_quality","evaluate",*src,"--manifest",str(manifest),"--output",str(out),
+        cmd=common+["aslm.v13_quality","evaluate",*src,"--manifest",str(manifest),"--output",str(out),
             "--device","cuda:0","--dtype",a.dtype,"--fewshot",str(a.fewshot),"--max-context",str(a.max_context),
             "--max-gen",str(a.max_gen),"--threads",str(a.threads),"--engine",engine]
+        if a.resume and out.is_file():cmd+=["--resume"]
+        return cmd
     def speed_cmd(engine,out,quality=None,baseline=None):
         cmd=common+["aslm.v13_speed","--checkpoint",str(checkpoint),"--quality-report",str(reference),
                     "--output",str(out),"--engine",engine,"--device","cuda:0","--dtype",a.dtype,
@@ -102,7 +122,8 @@ def main():
         i,u=card;log=run/f"{name}-{phase}.log"
         update(name,status="running",phase=phase,gpu=i,log=log.name)
         env=dict(os.environ,CUDA_VISIBLE_DEVICES=u,PYTHONUNBUFFERED="1",TOKENIZERS_PARALLELISM="false")
-        with log.open("w") as f:
+        with log.open("a" if a.resume else "w") as f:
+            if a.resume:f.write("\n--- resumed quality campaign ---\n");f.flush()
             proc=subprocess.run(cmd,cwd=ROOT,env=env,stdout=f,stderr=subprocess.STDOUT)
         return proc.returncode
     work=queue.Queue()

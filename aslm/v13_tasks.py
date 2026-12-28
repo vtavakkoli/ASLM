@@ -136,7 +136,7 @@ def make_manifest(names,limit,seed,output,exclude_manifest=None):
             row={"status":"ready","samples":sum(map(len,selection.values())),
                  "task_source":[str(t.get_config("dataset_path")) for t in (tasks[k] for k in selection)][:1],
                  "leaves":leaves,"selection_id":digest(leaves)}
-            print(f"{name}: {row['samples']} examples across {len(leaves)} tasks",flush=True)
+            print(f"{name}: {row['samples']} examples across {len(leaves)} selected tasks ({len(tasks)} available)",flush=True)
         except Exception as exc:
             row={"status":"unavailable","error":f"{type(exc).__name__}: {exc}"[:700]}
             print(f"{name}: {row['error']}",flush=True)

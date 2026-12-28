@@ -12,6 +12,7 @@ except ModuleNotFoundError as e:
 from lm_eval.tasks import TaskManager
 from lm_eval import utils
 from aslm.v13_quality import make_adapter,summarize_harness
+from aslm.v13_protocol import active_leaves,digest
 from aslm.v13_tasks import custom_specs,make_manager,load_tasks,resolve
 from aslm.v11_delta import DeltaSpectralLM,DeltaConfig
 
@@ -39,11 +40,15 @@ class HarnessTest(unittest.TestCase):
                   "test_split":"test","num_fewshot":0,"output_type":"multiple_choice","doc_to_text":"question",
                   "doc_to_choice":["A","B"],"doc_to_target":"answer","metric_list":[{"metric":"acc","aggregation":"mean","higher_is_better":True}]}
             (root/"task.yaml").write_text(json.dumps(task))
+            (root/"empty.yaml").write_text(json.dumps({**task,"task":"aslm_v13_unselected"}))
             manager=TaskManager(include_path=d)
-            tasks=load_tasks(["aslm_v13_tiny"],manager)
-            selection={"aslm_v13_tiny":{"indices":[1,3]}}
+            leaves={"aslm_v13_tiny":{"indices":[1,3],"spec":"aslm_v13_tiny"},
+                    "aslm_v13_unselected":{"indices":[],"spec":"aslm_v13_unselected"}}
+            selection=active_leaves({"leaves":leaves,"selection_id":digest(leaves),"samples":2})
+            tasks=load_tasks([v["spec"] for v in selection.values()],manager)
+            self.assertEqual(set(tasks),{"aslm_v13_tiny"})
             result=lm_eval.simple_evaluate(model=adapter,tasks=list(tasks.values()),samples={"aslm_v13_tiny":[1,3]},
                             num_fewshot=0,task_manager=manager,bootstrap_iters=0,log_samples=True)
             metrics,leaves=summarize_harness(result,selection)
-            self.assertIn("acc,none",metrics);self.assertEqual(len(leaves["aslm_v13_tiny"]["per_example"]),2)
+            self.assertIn("acc,none",metrics);self.assertEqual(set(leaves["aslm_v13_tiny"]["per_example"]),{"1:none","3:none"})
 if __name__=="__main__":unittest.main()

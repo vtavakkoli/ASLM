@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 
 from .v13_protocol import (CATALOG,CORE,HARNESS_VERSION,VERSION,checkpoint_fingerprint,
-                           digest,weighted_metrics,write_json)
+                           digest,weighted_metrics,write_json,active_leaves,retained_quality_rows)
 from .v13_tasks import check_harness,doc_hash,load_tasks,make_manifest,validate_manifest,make_manager
 
 
@@ -162,10 +162,12 @@ def summarize_harness(result,selection):
     scores=[];leafs={}
     for task,info in selection.items():
         n=len(info["indices"])
+        if n<1:raise ValueError(f"{task}: empty sample selection")
         metrics={k:float(v) for k,v in result["results"][task].items()
                  if k!="alias" and "stderr" not in k and isinstance(v,(int,float)) and math.isfinite(v)}
         samples=result.get("samples",{}).get(task,[])
         if len(samples)!=n or not metrics:raise RuntimeError(f"{task}: unexpected sample/metric count {len(samples)}/{n}")
+        if {s["doc_id"] for s in samples}!=set(info["indices"]):raise RuntimeError(f"{task}: evaluated document IDs differ from manifest")
         scores.append((n,metrics))
         per_example={}
         for sample in samples:
@@ -198,15 +200,24 @@ def evaluate(a):
                 "seed":manifest["seed"],"limit_per_benchmark":manifest["limit_per_benchmark"]},
             "gpu":{"name":torch.cuda.get_device_name(torch.device(a.device))},
             "engine_changes":changes,"benchmarks":{}}
+    if a.resume:
+        previous=json.loads(Path(a.output).read_text())
+        report["benchmarks"]=retained_quality_rows(previous,report,manifest)
+        print(f"Resume retained {len(report['benchmarks'])}/{len(manifest['benchmarks'])} completed benchmarks",flush=True)
     write_json(a.output,report)
     for name,row in manifest["benchmarks"].items():
+        if name in report["benchmarks"]:
+            print(f"SKIP {name}: validated previous result",flush=True);continue
         started=time.monotonic();before=adapter.truncated
         if row["status"]!="ready":
             report["benchmarks"][name]={"status":"unavailable","error":row.get("error")}
             write_json(a.output,report);continue
         print(f"START {name}: {row['samples']} examples",flush=True)
         try:
-            chosen=row["leaves"];tasks=load_tasks([v["spec"] for v in chosen.values()],manager)
+            chosen=active_leaves(row)
+            skipped=len(row["leaves"])-len(chosen)
+            if skipped:print(f"{name}: excluded {skipped} empty legacy tasks; original sample IDs unchanged",flush=True)
+            tasks=load_tasks([v["spec"] for v in chosen.values()],manager)
             if set(tasks)!=set(chosen):raise RuntimeError("task resolution changed")
             for key,info in chosen.items():
                 if doc_hash(tasks[key],info["indices"])!=info["doc_sha256"]:
@@ -243,7 +254,7 @@ def main():
     m=sub.add_parser("prepare");m.add_argument("--benchmarks",nargs="+",choices=tuple(CATALOG),default=list(CORE))
     m.add_argument("--exclude-manifest");m.add_argument("--limit",type=int,default=50);m.add_argument("--seed",type=int,default=2027);m.add_argument("--output",required=True)
     e=sub.add_parser("evaluate");src=e.add_mutually_exclusive_group(required=True);src.add_argument("--checkpoint");src.add_argument("--model")
-    e.add_argument("--manifest",required=True);e.add_argument("--output",required=True)
+    e.add_argument("--manifest",required=True);e.add_argument("--output",required=True);e.add_argument("--resume",action="store_true",help="retain validated completed benchmarks in existing output")
     e.add_argument("--device",default="cuda:0");e.add_argument("--dtype",choices=("bfloat16","float32"),default="bfloat16")
     e.add_argument("--fewshot",type=int,default=0);e.add_argument("--max-context",type=int,default=2048)
     e.add_argument("--max-gen",type=int,default=256);e.add_argument("--threads",type=int,default=4)

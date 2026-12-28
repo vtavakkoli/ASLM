@@ -1,6 +1,6 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.13.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v013--gpu-only-quality-first)
+[![Version](https://img.shields.io/badge/version-0.13.1-7c3aed)](https://github.com/vtavakkoli/ASLM#v013--gpu-only-quality-first)
 [![V0.13 quality checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml)
 [![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
 [![V0.11 validation](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v11-smoke.yml)
@@ -1186,3 +1186,31 @@ delete existing checkpoints, or assert GPU gains before measured results.
 includes deterministic protocol checks, tiny numerical parity checks,
 offline harness integration and an optional CUDA Graph correctness check.
 CPU-only CI exercises numerical correctness, not CPU throughput.
+
+
+### V0.13.1 — Resume and empty-subject correction
+
+Fast-50 may select fewer subjects than a benchmark contains. Legacy
+manifests could include subjects with empty index lists; the harness
+interpreted those as full-subject evaluations, making MMLU-Redux and
+C-Eval fail their sample-count checks. V0.13.1 excludes empty leaves
+before invoking the harness, verifies returned document IDs, and
+preserves existing nonempty sample IDs and manifest digests.
+
+After the original quality campaign exits (no running/queued jobs),
+resume its existing directory with the original checkpoint, model list,
+dtype, context and generation settings:
+
+```bash
+python -u scripts/launch_v13.py --campaign quality --resume \
+  --checkpoint logs/native-portable-bf16 \
+  --models Qwen/Qwen3.5-2B Qwen/Qwen3.5-0.8B \
+  --gpus auto --dtype bfloat16 --max-context 2048 --max-gen 256 \
+  --output-dir logs/aslm-v13-quality
+```
+
+The evaluator validates model/checkpoint/revision, manifest, protocol,
+GPU class and per-example sample coverage before retaining completed
+benchmark rows. It reruns incomplete rows only (or recomputes if a
+pretrained revision cannot be verified); prior logs are appended, not
+overwritten. No dataset redraw or checkpoint training is involved.

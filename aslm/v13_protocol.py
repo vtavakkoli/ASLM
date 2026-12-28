@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import random
 
-VERSION="0.13.0"
+VERSION="0.13.1"
 HARNESS_VERSION="0.4.11"
 CORE=("MMLU-Pro","MMLU-Redux","C-Eval","SuperGPQA","IFEval","MMMLU")
 CATALOG={
@@ -66,7 +66,52 @@ def balanced_samples(sizes,limit,seed,excluded=None):
         for k in pool:
             if sum(counts.values())==target:break
             counts[k]+=1
-    return {k:sorted(rng.sample(available[k],counts[k])) for k in sorted(counts)}
+    return {k:sorted(rng.sample(available[k],counts[k])) for k in sorted(counts) if counts[k]>0}
+
+
+def active_leaves(row):
+    """Empty legacy leaves mean no selected questions, never the entire task.
+
+    Keep the original manifest/selection IDs for existing experiment reports.
+    Validation occurs before filtering, so the manifest is not silently edited.
+    """
+    leaves=row["leaves"]
+    if row.get("selection_id")!=digest(leaves):raise ValueError("benchmark selection digest mismatch")
+    chosen={}
+    for name,info in leaves.items():
+        idx=info["indices"]
+        if not isinstance(idx,list) or any(type(i) is not int or i<0 for i in idx) or len(set(idx))!=len(idx):
+            raise ValueError(f"{name}: invalid sample indices")
+        if idx:chosen[name]=info
+    if not chosen or sum(len(i["indices"]) for i in chosen.values())!=row["samples"]:
+        raise ValueError("selected sample count mismatch")
+    return chosen
+
+
+def retained_quality_rows(previous,report,manifest):
+    """Resume only identical model/revision, protocol, hardware and manifests."""
+    for key in ("model","native","checkpoint_id","revision","engine","manifest_id",
+                "excluded_manifest_id","harness","protocol","gpu"):
+        if previous.get(key)!=report.get(key):raise ValueError(f"resume {key} mismatch")
+    if not report.get("native") and not report.get("revision"):
+        # A floating HF revision cannot establish identical weights.
+        return {}
+    retained={}
+    for name,row in manifest["benchmarks"].items():
+        old=previous.get("benchmarks",{}).get(name,{})
+        if row.get("status")!="ready" or old.get("status")!="completed":continue
+        if old.get("sample_id")!=row["selection_id"] or old.get("samples")!=row["samples"] or not old.get("metrics"):
+            continue
+        selected=active_leaves(row);leafs=old.get("leaf_metrics",{})
+        if set(leafs)!=set(selected):continue
+        # Same per-example document IDs and counts, not merely aggregate score.
+        valid=True
+        for task,info in selected.items():
+            leaf=leafs[task];idx=info["indices"];per=leaf.get("per_example",{})
+            if leaf.get("samples")!=len(idx) or len(per)!=len(idx) or {k.split(":",1)[0] for k in per}!=set(map(str,idx)):
+                valid=False;break
+        if valid:retained[name]=old
+    return retained
 
 
 def checkpoint_fingerprint(folder):
