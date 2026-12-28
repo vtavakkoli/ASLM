@@ -191,6 +191,31 @@ class TestV14(unittest.TestCase):
             self.assertIs(student.model.layers[0].mlp,original[0])
             self.assertIs(student.model.layers[0].linear_attn,original[1])
 
+            # A real rollback snapshot is accepted only when the restored
+            # model itself passes a second cache audit.
+            a.output=Path(output)/"rollback"
+            restored=[]
+            def fake_kd(teacher,student,windows,a,steps):
+                m=student.model.layers[0].mlp
+                snap={k:v.clone() for k,v in m.state_dict().items()}
+                with torch.no_grad():m.gate_proj.weight.add_(1)
+                restored.append((m,snap))
+                return [(m,snap)],{"steps":1}
+            def audit_restore(*args):
+                model=args[0]
+                if not restored:return good
+                m,snap=restored[0]
+                return good if torch.equal(m.gate_proj.weight,snap["gate_proj.weight"]) else failed
+            with patch("aslm.v14_campaign.cache_audit",side_effect=audit_restore), \
+                 patch("aslm.v14_campaign.trace_cache_failure",return_value=[]), \
+                 patch("aslm.v14_campaign.train_local",side_effect=replace_module), \
+                 patch("aslm.v14_campaign.train_logits",side_effect=fake_kd):
+                report=smoke(teacher,student,tok,[0],a)
+            self.assertEqual(report["selected_precision"],"native")
+            self.assertEqual(report["attempts"][0]["logit_kd_status"],"rejected")
+            self.assertTrue(report["attempts"][0]["pre_kd_cache"]["passed"])
+            self.assertIs(student.model.layers[0].mlp,original[0])
+
     def test_gate(self):
         self.assertTrue(relative_gate({"nll":3.},{"nll":3.05},1.1))
         self.assertFalse(relative_gate({"nll":3.},{"nll":3.2},1.1))

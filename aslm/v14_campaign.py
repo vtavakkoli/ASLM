@@ -294,18 +294,32 @@ def smoke(teacher,student,tok,rec,a):
                     _,attempt["ffn_backward"]=train_local(teacher,student,i,"mlp",windows,a,1,k=k,rank=rank)
                     _,attempt["delta_backward"]=train_local(teacher,student,rec[0],"linear_attn",windows,a,1,k=k,rank=rank)
                     rollback,attempt["logit_backward"]=train_logits(teacher,student,windows,a,1)
-                    del rollback
                 audit=cache_audit(student,windows,a.device,a.torch_dtype)
+                attempt["post_kd_cache"]=audit;persist()
+                attempt["logit_kd_status"]="passed" if audit["passed"] else "rejected"
+                if not audit["passed"] and rollback:
+                    # Backward success is separate from cache parity. Revert
+                    # the experimental KD step and check the locally distilled
+                    # candidate before changing its arithmetic or geometry.
+                    try:attempt["post_kd_layer_trace"]=trace_cache_failure(student,windows,a.device,audit)
+                    except Exception as e:attempt["trace_error"]=repr(e)
+                    for m,state in rollback:m.load_state_dict(state)
+                    print("Smoke: post-KD cache failed; checking pre-KD candidate after rollback",flush=True)
+                    audit=cache_audit(student,windows,a.device,a.torch_dtype)
+                    attempt["pre_kd_cache"]=audit
+                del rollback
                 attempt["candidate_cache"]=audit;persist()
                 if not audit["passed"]:
-                    attempt["layer_trace"]=trace_cache_failure(student,windows,a.device,audit)
+                    try:attempt["layer_trace"]=trace_cache_failure(student,windows,a.device,audit)
+                    except Exception as e:attempt["trace_error"]=repr(e)
                     attempt["status"]="rejected";persist()
                     continue
                 base.rotary_emb=IdentityRotary(rot)
                 pa=cache_audit(student,windows,a.device,a.torch_dtype)
                 attempt["positionless_cache"]=pa;persist()
                 if not pa["passed"]:
-                    attempt["positionless_layer_trace"]=trace_cache_failure(student,windows,a.device,pa)
+                    try:attempt["positionless_layer_trace"]=trace_cache_failure(student,windows,a.device,pa)
+                    except Exception as e:attempt["positionless_trace_error"]=repr(e)
                     attempt["positionless_status"]="rejected";persist()
                 else:attempt["positionless_status"]="passed"
                 # RoPE removal is an optional ablation, independently gated.

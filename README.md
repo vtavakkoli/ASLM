@@ -1309,3 +1309,9 @@ is independently gated and cannot block a valid with-RoPE model.
 FP32 arithmetic may reduce speed and must be benchmarked, not treated
 as acceleration by assumption. Use `--operator-precision native` or
 `--operator-precision fp32` to explicitly choose a mode.
+
+If the smoke model fails only after its one-step logit distillation,
+the exact pre-KD weights are restored and audited first. A passing
+pre-KD model can advance to progressive training, while the smoke KD
+attempt remains explicitly rejected. The subsequent campaign's KD
+stage independently verifies the trained model and rolls back failures.
