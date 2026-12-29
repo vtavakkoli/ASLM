@@ -1,0 +1,26 @@
+name: V0.15 parallel evaluator checks
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/v15_parallel.py'
+      - 'aslm/v13_quality.py'
+      - 'scripts/resume_v15_fast500.py'
+      - 'tests/test_v15_parallel.py'
+      - '.github/workflows/v15-parallel.yml'
+jobs:
+  request-parallelism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e '.[v13]'
+      - run: python -m unittest discover -s tests -p test_v15_parallel.py -v
+      - run: python scripts/resume_v15_fast500.py --help

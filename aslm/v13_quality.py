@@ -177,7 +177,7 @@ def summarize_harness(result,selection):
     return weighted_metrics(scores),leafs
 
 
-def evaluate(a, *, loaded=None):
+def evaluate(a, *, loaded=None, adapter_override=None, gpu_override=None, parallel_meta=None):
     import torch
     import lm_eval
     from lm_eval.tasks import TaskManager
@@ -188,9 +188,15 @@ def evaluate(a, *, loaded=None):
     dtype=getattr(torch,a.dtype)
     model,tok,identity=loaded if loaded is not None else load_model(a.checkpoint,a.model,a.device,dtype)
     if a.engine!="reference" and not identity["native"]:raise ValueError("native optimization requires native checkpoint")
-    changes=apply_engine(model,a.engine)
-    graph=GraphDecoder(model,a.max_context) if a.engine=="graph" else None
-    adapter=make_adapter(model,tok,a.device,a.max_context,a.max_gen,graph=graph)
+    if adapter_override is None:
+        changes=apply_engine(model,a.engine)
+        graph=GraphDecoder(model,a.max_context) if a.engine=="graph" else None
+        adapter=make_adapter(model,tok,a.device,a.max_context,a.max_gen,graph=graph)
+    else:
+        if loaded is None or a.engine!="reference" or gpu_override is None:
+            raise ValueError("parallel evaluator requires a supplied reference adapter and GPU identity")
+        changes={"engine":"reference"}
+        adapter=adapter_override
     manager=make_manager()
     report={"version":VERSION,"status":"running",**identity,"engine":a.engine,
             "manifest_id":manifest["manifest_id"],"excluded_manifest_id":manifest.get("excluded_manifest_id"),"harness":HARNESS_VERSION,
@@ -198,8 +204,9 @@ def evaluate(a, *, loaded=None):
                 "mode":"raw-prompt greedy, likelihood for multiple choice; no thinking protocol",
                 "max_context":a.max_context,"max_gen":a.max_gen,"dtype":a.dtype,
                 "seed":manifest["seed"],"limit_per_benchmark":manifest["limit_per_benchmark"]},
-            "gpu":{"name":torch.cuda.get_device_name(torch.device(a.device))},
+            "gpu":gpu_override if gpu_override is not None else {"name":torch.cuda.get_device_name(torch.device(a.device))},
             "engine_changes":changes,"benchmarks":{}}
+    if parallel_meta is not None:report["parallel"]=parallel_meta
     if a.resume:
         previous=json.loads(Path(a.output).read_text())
         report["benchmarks"]=retained_quality_rows(previous,report,manifest)

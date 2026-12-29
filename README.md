@@ -1393,3 +1393,45 @@ Outputs: `smoke.json`, `status.json`, `v14-isolated.json`,
 per-model quality JSON, and `summary.json`. Inspect the actual compressed
 layer count, mixed-rank allocation, parameter count and qualified speedup.
 The fused kernel is experimental; CPU CI cannot confirm CUDA performance.
+
+### Resume Fast-500 with all available GPUs
+
+A saved V15 campaign can be resumed **without repeating training**, using one
+replica per idle permitted GPU. The coordinator distributes independent
+requests dynamically, retains the original no-padding, single-request
+reference decoding and lets the original lm-eval harness aggregate all metrics
+(including IFEval instance-level metrics). Completed benchmark rows are
+validated against the exact saved manifest, model revision, parameter count and
+protocol before reuse. Candidate weights and selected runtime backends come
+from the saved patch; replicas run a small cross-GPU numerical smoke probe.
+
+```bash
+PY=python
+RUN=$(cat logs/v15-latest.txt)
+nohup "$PY" -u scripts/resume_v15_fast500.py --run "$RUN" \
+    --gpus auto --takeover --handoff-wait 900 \
+    > "${RUN}.fast500-parallel.log" 2>&1 &
+tail -F "${RUN}.fast500-parallel.log"
+```
+
+With `--takeover`, only the matching own-user legacy V15 process is stopped,
+after it writes its next completed benchmark row. The original process remains
+running if no checkpoint boundary appears before the timeout. Set
+`--handoff-wait 0` only if you accept restarting the unfinished benchmark
+immediately. A running evaluation cannot be modified in-place.
+
+GPU discovery respects CUDA_VISIBLE_DEVICES and shared reservation locks; busy
+cards are not taken from other processes. CPU cores are apportioned from the
+actual scheduler affinity, with separate CPU sets and tokenizer thread budgets
+per worker. By default PyTorch intra-op threads are capped at four per GPU to
+avoid oversubscription. The log shows the GPU count and CPU allocations; actual
+utilization depends on generation/preprocessing demand. No model/data
+parallelism claim: this accelerates independent test requests, not per-token
+model decoding. Parallel outputs update the original Fast500 report and
+summary; single-GPU throughput measurements are not replaced with aggregate
+multi-GPU throughput.
+
+GPU worker smoke is performed on the target machine; CPU CI checks request
+routing and original-adapter compatibility. Failed jobs can be resumed by
+rerunning the command, retaining completed metrics. A partially evaluated
+benchmark may need to be rerun.
