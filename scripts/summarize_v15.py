@@ -18,7 +18,7 @@ def main():
     rows={}
     for r in s.get("layers",[]):
         if r["status"]!="running":rows[r["layer"]]=r
-    ranks=Counter(r["k"] for r in rows.values() if r["status"]=="passed")
+    ranks=Counter(r["k"] for r in rows.values() if r["status"] in ("passed","retained_existing"))
     print(f"Layers screened: {len(rows)}/24 | compressed: {sum(ranks.values())}/24 | rank allocation: {dict(sorted(ranks.items()))} | dense retained: {sum(r['status']=='dense_restored' for r in rows.values())}")
     if (a.run/"summary.json").exists():
         d=json.loads((a.run/"summary.json").read_text())

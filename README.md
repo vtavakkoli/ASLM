@@ -1323,7 +1323,10 @@ stage independently verifies the trained model and rolls back failures.
 V14's K8 full-rank spectral operators are not compression. V15 starts from the
 pinned dense Qwen3.5-2B teacher and keeps the original recurrence, full attention,
 RoPE, embeddings and output head. It tries **each of the 24 FFNs individually**,
-with K4/K6/K7. Rejected layers remain genuinely dense; K8 is an audit only.
+with K4/K6/K7. Coverage-first allocation installs K7 sequentially, synchronizes,
+retries remaining dense layers, and only then tries lowering accepted ranks to
+K4/K6. A rejected rank reduction restores the prior compressed layer. Rejected
+initial replacements remain genuinely dense; K8 is an audit only.
 V14 and standalone native ASLM remain available.
 
 For an input block with uncentered activation covariance C and weight W,
@@ -1373,8 +1376,9 @@ nohup "$PY" -u scripts/launch_v15.py --gpus auto --output-dir "$RUN" -- \
 ```
 
 Add `--v14-patch PATH/candidate-patch.pt` to profile the isolated V14
-compressed FFN (requires the same pinned revision). Add `--passes 2` to retry
-dense layers after initial synchronization; add `--extra-windows 256` for a
+compressed FFN (requires the same pinned revision). The default two passes maximize layer coverage before reducing ranks (use
+`--allocation greedy --passes 1` for direct K4/K6/K7 comparison, or
+`--passes 1` for coverage-only screening). Add `--extra-windows 256` for a
 bounded streaming FineWeb-Edu supplement if dataset access is available.
 Use `--revision SHA` to reproduce a specific pinned teacher.
 

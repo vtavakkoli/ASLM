@@ -283,18 +283,19 @@ def safe_audit(student,val,a):
     return cache_audit(student,val,a.device,a.torch_dtype)
 
 
-def replace_layer(teacher,student,i,data,val,base,current,a,record,global_train):
+def replace_layer(teacher,student,i,data,val,base,current,a,record,global_train,ranks):
     layer=backbone(student).layers[i];old=layer.mlp
+    dense=backbone(teacher).layers[i].mlp
     ci,cd,local,check=calibration(teacher,student,i,data,a)
-    for k in a.ks:
+    for k in ranks:
         for method in a.methods:
             attempt={"k":k,"basis":method,"status":"running"}
             record["attempts"].append(attempt)
             write_json(a.output/"current-layer.json",record)
             print(f"Layer {i+1:02d}/24: {method} K{k}/8",flush=True)
-            candidate=AdaptiveFFN(old,ci,cd,k,method=method)
+            candidate=AdaptiveFFN(dense,ci,cd,k,method=method)
             attempt["initial_energy_proxy"]=candidate.initial_retention
-            if count_params(candidate)>=count_params(old):
+            if count_params(candidate)>=count_params(dense):
                 raise RuntimeError("non-compressive rank incorrectly selected")
             attempt["training"]=train_local(candidate,local,check,a,a.local_steps)
             layer.mlp=candidate
@@ -302,7 +303,7 @@ def replace_layer(teacher,student,i,data,val,base,current,a,record,global_train)
             try:
                 metric=heldout(student,val,a.device,a.keep)
                 attempt["metric"]=metric
-                if k==a.ks[-1] and not gate(base,current,metric,a) and a.recovery_steps:
+                if k==ranks[-1] and not gate(base,current,metric,a) and a.recovery_steps:
                     # Recovery is tested only on the most conservative compressed rank.
                     # Never train other accepted layers while deciding this replacement.
                     import copy
@@ -316,7 +317,7 @@ def replace_layer(teacher,student,i,data,val,base,current,a,record,global_train)
                 if gate(base,current,metric,a):
                     audit=safe_audit(student,val,a);attempt["cache"]=audit
                     if audit["passed"]:
-                        attempt["profile"]=profile(old,candidate,check,a)
+                        attempt["profile"]=profile(dense,candidate,check,a)
                         # Numerical parity of the selected runtime, not only torch reference.
                         if candidate.backend!="torch":
                             fused_metric=heldout(student,val,a.device,a.keep)
@@ -335,7 +336,10 @@ def replace_layer(teacher,student,i,data,val,base,current,a,record,global_train)
                 if not accepted:layer.mlp=old
             del candidate
             cleanup()
-    record.update(status="dense_restored",metric=current)
+    if isinstance(old,AdaptiveFFN):
+        record.update(status="retained_existing",k=old.k,basis=old.method,backend=old.backend,metric=current)
+    else:
+        record.update(status="dense_restored",metric=current)
     return current
 
 
@@ -528,20 +532,36 @@ def campaign(a):
         legacy=prior_layer_profile(teacher,student,a.v14_patch,train,a,meta)
         write_json(a.output/"v14-isolated.json",legacy)
         update("v14-isolated",legacy["status"])
+        # Coverage-first allocation: first install the least lossy genuinely
+        # compressed rank everywhere possible. Only after global sync, revisit
+        # rejected dense layers and then tighten existing ranks. This prevents
+        # the earliest K4 layers from spending the full global quality budget.
         for passno in range(a.passes):
-            for i,layer in enumerate(backbone(student).layers):
-                if isinstance(layer.mlp,AdaptiveFFN):continue
-                rec={"layer":i,"pass":passno+1,"attempts":[],"status":"running"}
+            layers=backbone(student).layers
+            order=list(range(len(layers)))
+            if passno and a.allocation=="coverage-first":
+                order.sort(key=lambda i:isinstance(layers[i].mlp,AdaptiveFFN))
+            for progress,i in enumerate(order,1):
+                existing=layers[i].mlp
+                if isinstance(existing,AdaptiveFFN):
+                    if a.allocation!="coverage-first" or passno==0:continue
+                    ranks=[k for k in a.ks if k<existing.k]
+                elif a.allocation=="coverage-first":
+                    ranks=[max(a.ks)]
+                else:ranks=list(a.ks)
+                if not ranks:continue
+                rec={"layer":i,"pass":passno+1,"attempts":[],"status":"running",
+                     "previous_k":existing.k if isinstance(existing,AdaptiveFFN) else None,"rank_candidates":ranks}
                 status["layers"].append(rec)
                 update(f"layer-{i+1:02d}-pass-{passno+1}","running")
                 data=random.Random(a.seed+100*passno+i).sample(train,a.calibration_windows)
-                current=replace_layer(teacher,student,i,data,val,baseline,current,a,rec,train)
+                current=replace_layer(teacher,student,i,data,val,baseline,current,a,rec,train,ranks)
                 status["accepted_layers"]=len(converted(student))
                 update(f"layer-{i+1:02d}-pass-{passno+1}",rec["status"],metric=current)
-                print(f"Progress: {i+1}/24 layers tried | compressed={len(converted(student))} | screen PPL={current['perplexity']:.3f}",flush=True)
+                print(f"Pass {passno+1}/{a.passes} progress: {progress}/24 | compressed={len(converted(student))} | screen PPL={current['perplexity']:.3f}",flush=True)
             update(f"sync-pass-{passno+1}","running")
             current=sync(teacher,student,train,val,baseline,current,a,status["sync"])
-            update(f"sync-pass-{passno+1}","passed",metric=current)
+            update(f"sync-pass-{passno+1}","passed" if converted(student) else "no_replacements",metric=current)
         # Runtime qualification after all training. Re-profile on actual
         # input activations; check selected backend cache after *each* switch.
         update("runtime-profile","running")
@@ -624,7 +644,8 @@ def main():
     p.add_argument("--train-windows",type=int,default=512);p.add_argument("--extra-windows",type=int,default=0)
     p.add_argument("--calibration-windows",type=int,default=64);p.add_argument("--local-holdout",type=int,default=8)
     p.add_argument("--screen-windows",type=int,default=24);p.add_argument("--confirm-windows",type=int,default=64)
-    p.add_argument("--local-steps",type=int,default=120);p.add_argument("--passes",type=int,default=1)
+    p.add_argument("--local-steps",type=int,default=120);p.add_argument("--passes",type=int,default=2)
+    p.add_argument("--allocation",choices=["coverage-first","greedy"],default="coverage-first")
     p.add_argument("--recovery-steps",type=int,default=16);p.add_argument("--sync-steps",type=int,default=12);p.add_argument("--sync-layers",type=int,default=1);p.add_argument("--sync-sweeps",type=int,default=2)
     p.add_argument("--lr-start",type=float,default=1e-3);p.add_argument("--lr-end",type=float,default=5e-5)
     p.add_argument("--basis-lr-scale",type=float,default=.1);p.add_argument("--basis-reg",type=float,default=.001)
