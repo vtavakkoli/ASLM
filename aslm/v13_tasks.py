@@ -101,7 +101,7 @@ def doc_hash(task,indices):
     return digest([docs[i] for i in indices])
 
 
-def make_manifest(names,limit,seed,output,exclude_manifest=None):
+def make_manifest(names,limit,seed,output,exclude_manifest=None,*,allow_partial_limit=False):
     from lm_eval.tasks import TaskManager
     manager=make_manager();version=check_harness()
     results={"format":"aslm-fast-standard-v1","harness":version,
@@ -129,7 +129,7 @@ def make_manifest(names,limit,seed,output,exclude_manifest=None):
                     exclude[k]=info["indices"]
             selection=balanced_samples({k:len(t.eval_docs) for k,t in tasks.items()},limit,
                                        int(digest([seed,name])[:16],16),exclude)
-            if not selection or sum(map(len,selection.values()))!=limit:raise ValueError("insufficient distinct evaluation examples for requested limit")
+            if not selection or (not allow_partial_limit and sum(map(len,selection.values()))!=limit):raise ValueError("insufficient distinct evaluation examples for requested limit")
             customs={s["task"]:s for s in specs if isinstance(s,dict)}
             leaves={k:{"spec":customs.get(k,k),"indices":idx,"doc_sha256":doc_hash(tasks[k],idx)}
                     for k,idx in selection.items()}

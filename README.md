@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.14.2-7c3aed)](https://github.com/vtavakkoli/ASLM#v014--progressive-spectral-replacement)
+[![Version](https://img.shields.io/badge/version-0.15.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v015--activation-aware-spectral-replacement)
+[![V0.15 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v15-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v15-smoke.yml)
 [![V0.14 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml)
 [![V0.13 quality checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml)
 [![V0.12 native training](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v12-smoke.yml)
@@ -32,6 +33,7 @@ ASLM investigates whether useful neural representations can be learned and compu
 | 0.9 | [hardware-aware](#v09--hardware-aware-spectral-language-model) | Structured columns, fused CUDA kernels, progressive tiers and native training |
 | 0.10 | [native spectral](#v010--native-spectral-language-model) | Learned support, compact GEMMs, native token-budget training, parameter-matched controls and CPU/CUDA comparison |
 | 0.11 | [Delta–Spectral Hybrid](#v011--delta-spectral-hybrid-and-execution-optimization) | Native recurrent delta memory, periodic attention, AVX-512/Triton selected-frequency execution, real INT8 controls |
+| 0.15 | [Activation-aware spectral replacement](#v015--activation-aware-spectral-replacement) | Learned generalized block bases, compact BF16 FFNs, per-layer distillation, fused split-K GEMV, independent Fast50/Fast500 |
 
 V0.6 and V0.7 are execution options over the trained architecture, not separate pretrained checkpoints. All variants train from scratch with the same corpus and objective; optional auxiliary prediction can be disabled with `--mtp-weight 0`.
 
@@ -1315,3 +1317,75 @@ the exact pre-KD weights are restored and audited first. A passing
 pre-KD model can advance to progressive training, while the smoke KD
 attempt remains explicitly rejected. The subsequent campaign's KD
 stage independently verifies the trained model and rolls back failures.
+
+## V0.15 — Activation-aware spectral replacement
+
+V14's K8 full-rank spectral operators are not compression. V15 starts from the
+pinned dense Qwen3.5-2B teacher and keeps the original recurrence, full attention,
+RoPE, embeddings and output head. It tries **each of the 24 FFNs individually**,
+with K4/K6/K7. Rejected layers remain genuinely dense; K8 is an audit only.
+V14 and standalone native ASLM remain available.
+
+For an input block with uncentered activation covariance C and weight W,
+regularize C, then eigendecompose C^(1/2) W^T W C^(1/2).
+If U_k contains its leading k eigenvectors, the encoder E=C^(-1/2) U_k and
+decoder D=W C^(1/2) U_k minimize the regularized block output reconstruction
+error. The shared gate/up encoder uses the joint Gram matrix. Down projection
+uses post-SwiGLU activation covariance. This is optimal for the isolated
+regularized block objective, not for the entire nonlinear network. Local
+distillation learns the retained continuous subspace and compact weights.
+K is selected by quality gates, not a discrete learned mask.
+Optional fixed DCT support control: `--methods learned dct`.
+
+- Genuine V14 compressed FFN isolated profile (`--v14-patch`), dense K8 restore.
+- Current-student-prefix activation calibration, teacher function and residual
+  alignment, local best-checkpoint selection and end-to-end K7 recovery.
+- BF16 compact projections with FP32 accumulation and FP32 master training
+  parameters. Gate/up share one transform and packed projection. Optional
+  Triton fused input transform/packing + cuBLAS or fused single-token transform + split-K compact GEMV (no dense weight
+  reconstruction); use only if numerically audited and faster than compact GEMM.
+- All converted FFNs participate in rotating end-to-end KL, hidden-state
+  alignment and CE synchronization panels. No full-size Adam checkpoint.
+  Log-linear main LR 1e-3 to 5e-5; basis LR is 0.1 times main LR.
+  Failed quality updates roll back. Dense attention weights remain frozen.
+- Independent held-out LM, cache parity, synchronized cached decode and matched
+  six-benchmark Fast50 and Fast500 screening. Fast500 excludes Fast50; if fewer
+  than 500 distinct examples remain in a benchmark (e.g. IFEval), report actual
+  N. Neither suite is used to tune the model. Raw prompts, not published Qwen
+  instruct scores. A screening margin is not statistical equivalence.
+- One final compact patch, no older checkpoints generated or removed. GPU
+  speed claims require passing both benchmark gates and held-out LM/cache
+  audits; 2x is a target, never assumed.
+
+Run from repository root with the existing PyTorch/Transformers/lm-eval
+environment. The launcher reserves one idle permitted GPU, runs a real GPU
+smoke test (full-rank numerical check, compressed local backward and full-model
+KD backward, cache parity and kernel probe), then automatically trains and
+evaluates. Set `--smoke-only` for smoke alone.
+
+```bash
+PY=python
+RUN="logs/aslm-v15-$(date +%Y%m%d-%H%M%S)"
+nohup "$PY" -u scripts/launch_v15.py --gpus auto --output-dir "$RUN" -- \
+    --model Qwen/Qwen3.5-2B --dtype bfloat16 --ks 4 6 7 \
+    --local-steps 120 --lr-start 1e-3 --lr-end 5e-5 \
+    --sync-steps 12 --sync-sweeps 2 > "${RUN}.launch.log" 2>&1 &
+```
+
+Add `--v14-patch PATH/candidate-patch.pt` to profile the isolated V14
+compressed FFN (requires the same pinned revision). Add `--passes 2` to retry
+dense layers after initial synchronization; add `--extra-windows 256` for a
+bounded streaming FineWeb-Edu supplement if dataset access is available.
+Use `--revision SHA` to reproduce a specific pinned teacher.
+
+```bash
+RUN=$(cat logs/v15-latest.txt)
+tail -F "${RUN}.launch.log"
+python scripts/summarize_v15.py "$RUN"
+```
+
+Outputs: `smoke.json`, `status.json`, `v14-isolated.json`,
+`operator-profiles.json`, `candidate-patch.pt`, independent manifests and
+per-model quality JSON, and `summary.json`. Inspect the actual compressed
+layer count, mixed-rank allocation, parameter count and qualified speedup.
+The fused kernel is experimental; CPU CI cannot confirm CUDA performance.

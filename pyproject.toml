@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aslm"
-version = "0.14.2"
+version = "0.15.0"
 description = "Adaptive Spectral Language Model research laboratory"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.4", "numpy>=1.24"]
 
 [project.optional-dependencies]
+v15 = ["datasets>=3", "transformers>=5.2", "lm_eval[ifeval]==0.4.11", "triton>=3"]
 v14 = ["datasets>=3", "transformers>=5.2", "lm_eval[ifeval]==0.4.11"]
 v13 = ["datasets>=3", "transformers>=5.2", "lm_eval[ifeval]==0.4.11"]
 v12 = ["datasets>=3", "transformers>=5.2", "tokenizers>=0.21"]
