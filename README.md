@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.15.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v015--activation-aware-spectral-replacement)
+[![Version](https://img.shields.io/badge/version-0.16.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v016--forced-full-ffn-spectral-recovery-experimental)
+[![V0.16 recovery checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v16-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v16-smoke.yml)
 [![V0.15 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v15-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v15-smoke.yml)
 [![V0.14 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml)
 [![V0.13 quality checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v13-smoke.yml)
@@ -1435,3 +1436,46 @@ GPU worker smoke is performed on the target machine; CPU CI checks request
 routing and original-adapter compatibility. Failed jobs can be resumed by
 rerunning the command, retaining completed metrics. A partially evaluated
 benchmark may need to be rerun.
+
+### V0.16 — Forced full-FFN spectral recovery (experimental)
+
+V0.15 retained seven K7 FFNs; its Fast500 quality and end-to-end speed gates
+did not qualify. V0.16 instead **forces every one of the 24 FFNs** into the
+compact learned spectral basis for each requested K7/K6/K4 candidate.
+Attention, recurrence, embeddings and the vocabulary head remain the original
+Qwen operators. This is a progressively converted Qwen model, not a fully
+native spectral language model.
+
+- Fit the gate/up and nonlinear down projections using streaming, regularized
+  compact-domain least squares, keeping only held-out improvements.
+- Refine individual FFNs with FP32-master/BF16 execution and low-LR decay.
+- Run end-to-end rotating-panel logit/hidden-state distillation; preserve the
+  forced rank even when an individual update is rolled back.
+- Select the smallest complete, cache-valid rank within the validation PPL
+  margin, or the best validation PPL if none meets it.
+- Recheck held-out LM, GPU decode, cache consistency and matched Fast50.
+  The original V15 teacher Fast50 is reused only with matching metadata.
+  Fast500 is a separate requirement; this campaign does not make a final
+  quality-preserving speedup claim.
+- Use permitted, idle GPUs for independent layer fitting, concurrent rank
+  recovery and parallel Fast50. The 1M target counts repeated **input-token
+  exposures during global KD**, not unique corpus tokens or optimizer steps.
+  The three-hour budget is a target with time-limited stages; insufficient
+  time or devices may yield partial results rather than false success.
+
+```bash
+PY=python
+SOURCE=$(cat logs/v15-latest.txt)
+RUN=logs/aslm-v16-$(date +%Y%m%d-%H%M%S)
+nohup "$PY" -u scripts/launch_v16.py --source-run "$SOURCE" \
+    --gpus auto --hours 3 --ranks 7 6 4 --sync-tokens 1000000 \
+    --output-dir "$RUN" > "${RUN}.launch.log" 2>&1 &
+tail -F "${RUN}.launch.log"
+```
+
+The launcher runs a real-GPU local recovery smoke test before the full campaign.
+Use `--smoke-only` for the preflight alone. Monitor progress with
+`python scripts/summarize_v16.py "$(cat logs/v16-latest.txt)"`.
+Only the selected new weight checkpoint is retained after selection; previous
+runs are left untouched. This release adds CPU numerical regression tests;
+GPU behavior and quality must be confirmed on the target hardware.
