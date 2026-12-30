@@ -1437,6 +1437,22 @@ routing and original-adapter compatibility. Failed jobs can be resumed by
 rerunning the command, retaining completed metrics. A partially evaluated
 benchmark may need to be rerun.
 
+### V0.16.1 — Full single-GPU Colab screening (experimental)
+
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V161_Full_Colab.ipynb)
+
+The full notebook supports the Tesla T4 (FP32) and modern BF16 GPUs with
+approximately 14 GiB or more visible VRAM. It runs one model on CUDA at a
+time; exact, unquantized teacher targets are cached on disk for panel KD.
+Default K7 converts all 24 FFNs; choose K6 or K4 in the first settings cell
+for a separate run. It runs paired held-out LM, GPU decode throughput, five
+greedy text-generation probes and six matched Fast50 benchmarks by default.
+The T4 pilot uses 32 local updates per layer and up to 24,576 global input-token
+exposures within a 60-minute recovery budget. The overall run may take longer.
+It exports JSON reports and logs automatically, even after Python-level errors.
+A saved checkpoint is retained in the temporary runtime but excluded from the
+ZIP. The screening is not a full Fast500 quality or acceleration claim.
+
 ### V0.16 — Forced full-FFN spectral recovery (experimental)
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V16_Colab.ipynb)
