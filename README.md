@@ -1444,7 +1444,8 @@ benchmark may need to be rerun.
 **Colab pilot:** use the notebook for a one-GPU smoke test, a reduced K7
 24-FFN recovery run on suitable BF16 hardware, and fresh same-GPU baseline
 evaluation. It does not need the V15 LRZ artifact. Optional matched Fast50
-and a lightweight result ZIP are included. The pilot is not the full
+and automatic download of a lightweight result ZIP at the end of the run are included.
+Python-level failures also trigger export of partial logs and status. The pilot is not the full
 three-rank, million-exposure campaign.
 
 V0.15 retained seven K7 FFNs; its Fast500 quality and end-to-end speed gates
