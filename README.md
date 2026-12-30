@@ -1439,6 +1439,14 @@ benchmark may need to be rerun.
 
 ### V0.16 — Forced full-FFN spectral recovery (experimental)
 
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V16_Colab.ipynb)
+
+**Colab pilot:** use the notebook for a one-GPU smoke test, a reduced K7
+24-FFN recovery run on suitable BF16 hardware, and fresh same-GPU baseline
+evaluation. It does not need the V15 LRZ artifact. Optional matched Fast50
+and a lightweight result ZIP are included. The pilot is not the full
+three-rank, million-exposure campaign.
+
 V0.15 retained seven K7 FFNs; its Fast500 quality and end-to-end speed gates
 did not qualify. V0.16 instead **forces every one of the 24 FFNs** into the
 compact learned spectral basis for each requested K7/K6/K4 candidate.
