@@ -353,7 +353,7 @@ def final_hidden(model,x,keep):
     return out,hidden[0]
 
 
-def sync(teacher,student,train,val,base,current,a,records,*,only_indices=None,strict_improvement=True):
+def sync(teacher,student,train,val,base,current,a,records,*,only_indices=None,strict_improvement=True,teacher_targets=None):
     """All converted FFNs participate via rotating end-to-end panels.
     Each panel is optimized on teacher KL + hidden alignment + next-token CE.
     No trainable dense weights or optimizer replica for the whole 2B model."""
@@ -381,9 +381,16 @@ def sync(teacher,student,train,val,base,current,a,records,*,only_indices=None,st
                     lr=schedule(global_step,total,a.lr_start,a.lr_end)
                     if first_lr is None:first_lr=lr
                     apply_lr(opt,lr,a)
-                    w=train[(global_step*17+13)%len(train)].to(a.device)
+                    window=train[(global_step*17+13)%len(train)]
+                    w=window.to(a.device)
                     x=w[:,:-1];y=w[:,1:][:,-a.keep:]
-                    with torch.no_grad():t,th=final_hidden(teacher,x,a.keep)
+                    with torch.no_grad():
+                        if teacher_targets is None:
+                            t,th=final_hidden(teacher,x,a.keep)
+                        else:
+                            # Exact pinned teacher logits and final hidden state, precomputed
+                            # on the same tokens; the dense teacher need not reside on CUDA.
+                            t,th=teacher_targets(window)
                     opt.zero_grad(set_to_none=True)
                     s,sh=final_hidden(student,x,a.keep)
                     temp=a.temperature
