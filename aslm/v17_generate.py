@@ -7,10 +7,10 @@ from .v17_model import StudentLM
 
 def load_student(checkpoint, device, dtype):
     payload=torch.load(checkpoint,map_location="cpu",weights_only=True)
-    c=StudentSpec(**payload["config"])
-    if student_counts(c)["trainable_parameters"]>BUDGET or payload["revision"]!=REVISION:
+    from .v17_campaign import architecture_model, architecture_counts
+    c,m=architecture_model(payload["config"])
+    if architecture_counts(c)["trainable_parameters"]>BUDGET or payload["revision"]!=REVISION:
         raise ValueError("unexpected ASLM-376M checkpoint")
-    m=StudentLM(c)
     m.load_state_dict(payload["state"],strict=True)
     del payload
     return m.to(device=device,dtype=dtype).eval()

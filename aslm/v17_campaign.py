@@ -69,10 +69,39 @@ def embedding_init(m, rank, seed):
     return coords * (.02 / coords.square().mean().sqrt().clamp_min(1e-8))
 
 
+def architecture_spec(a, vocab):
+    if a.architecture=="v18":
+        from .v18_config import make_spec as make_spectral_spec
+        return make_spectral_spec(vocab,global_rank=a.global_rank,rope=not a.no_rope,
+                                  learned_support=not a.fixed_support)
+    return make_spec(vocab)
+
+
+def architecture_counts(c):
+    if hasattr(c,"global_rank"):
+        from .v18_config import spectral_counts
+        return spectral_counts(c)
+    return student_counts(c)
+
+
+def architecture_model(config):
+    if "global_rank" in config:
+        from .v18_config import GlobalSpectralSpec
+        from .v18_model import GlobalSpectralLM
+        c=GlobalSpectralSpec(**config)
+        return c,GlobalSpectralLM(c)
+    c=StudentSpec(**config)
+    return c,StudentLM(c)
+
+
+def target_root(a):
+    return a.teacher_cache if a.teacher_cache is not None else a.output
+
+
 def manifest(a, m, c):
     return {"teacher": TEACHER, "revision": REVISION, "teacher_parameters": TEACHER_PARAMETERS,
             "transformers": TRANSFORMERS, "dtype": a.dtype, "device": torch.cuda.get_device_name(0),
-            "config": asdict(c), "counts": student_counts(c), "context": a.context,
+            "config": asdict(c), "counts": architecture_counts(c), "architecture":a.architecture, "context": a.context,
             "keep": a.keep, "topk": a.topk, "temperature": a.temperature, "seed": a.seed,
             "train_windows": a.train_windows, "validation_windows": a.validation_windows,
             "test_windows": a.test_windows, "embedding_init": "sampled_teacher_PCA",
@@ -83,11 +112,16 @@ def manifest(a, m, c):
 @torch.no_grad()
 def prepare(a):
     out = a.output
+    if a.teacher_cache is not None:
+        meta,_=load_data(a)
+        write_json(out/"shared-targets.json",meta)
+        print("Validated shared teacher targets:",target_root(a),flush=True)
+        return
     if (out/"targets.json").exists():
         raise FileExistsError("Target cache already committed; use --phase train or a fresh output directory")
     m, tok = teacher(a)
     vocab = int(m.get_output_embeddings().weight.shape[0])
-    c = make_spec(vocab)
+    c = architecture_spec(a,vocab)
     meta = manifest(a,m,c)
     if m.get_input_embeddings().weight.shape[0] != vocab or len(tok) > vocab:
         raise ValueError("teacher tokenizer/input/output vocabulary mismatch")
@@ -131,12 +165,20 @@ def prepare(a):
 
 
 def load_data(a):
-    meta=read(a.output/"targets.json")
-    for key in ("context","keep","topk","temperature","seed","dtype"):
+    root=target_root(a)
+    meta=read(root/"targets.json")
+    for key in ("context","keep","topk","temperature","seed","dtype","train_windows",
+                "validation_windows","test_windows"):
         if meta[key]!=getattr(a,key):raise ValueError(f"Target cache mismatch: {key}")
-    if meta["revision"]!=REVISION or meta["teacher"]!=TEACHER:
+    if meta["revision"]!=REVISION or meta["teacher"]!=TEACHER or meta["teacher_parameters"]!=TEACHER_PARAMETERS:
         raise ValueError("wrong teacher cache")
-    windows=torch.load(a.output/"windows.pt",weights_only=True,map_location="cpu")
+    c=architecture_spec(a,meta["teacher_vocab"])
+    if meta["config"]["embedding_rank"]!=c.embedding_rank or meta["config"]["vocab_size"]!=c.vocab_size:
+        raise ValueError("embedding cache incompatible with student")
+    if a.teacher_cache is None and meta["config"]!=asdict(c):
+        raise ValueError("architecture changed; use a new output directory and --teacher-cache")
+    meta={**meta,"config":asdict(c),"counts":architecture_counts(c),"architecture":a.architecture}
+    windows=torch.load(root/"windows.pt",weights_only=True,map_location="cpu")
     for name,rows in windows.items():
         if [window_key(w) for w in rows]!=meta["windows"][name]:raise ValueError("corpus cache mismatch")
     return meta, windows
@@ -154,13 +196,13 @@ STAGES = (
 
 def train(a):
     meta, windows=load_data(a);out=a.output
+    if a.teacher_cache is not None:write_json(out/"shared-targets.json",meta)
     if (out/"student.pt").exists():raise FileExistsError("Student exists; use a fresh run or evaluate the checkpoint")
-    c=StudentSpec(**meta["config"])
     torch.manual_seed(a.seed);random.seed(a.seed)
-    m=StudentLM(c)
+    c,m=architecture_model(meta["config"])
     n=sum(p.numel() for p in m.parameters())
-    if n!=student_counts(c)["trainable_parameters"] or n>BUDGET:raise AssertionError("parameter budget mismatch")
-    m.embed.weight.data.copy_(torch.load(out/"embedding-init.pt",weights_only=True,map_location="cpu"))
+    if n!=architecture_counts(c)["trainable_parameters"] or n>BUDGET:raise AssertionError("parameter budget mismatch")
+    m.embed.weight.data.copy_(torch.load(target_root(a)/"embedding-init.pt",weights_only=True,map_location="cpu"))
     m=m.to(a.device)
     m.activation_checkpointing=a.checkpoint_activations
     opt=torch.optim.AdamW(m.parameters(),lr=STAGES[0][3],weight_decay=.01,foreach=False)
@@ -174,7 +216,7 @@ def train(a):
         m.train()
         return result
     initial=validation()
-    report={"status":"running","parameters":n,"parameter_reduction":1-n/TEACHER_PARAMETERS,
+    report={"status":"running","architecture":a.architecture,"config":asdict(c),"parameters":n,"parameter_reduction":1-n/TEACHER_PARAMETERS,
             "planned_steps":a.steps,"unique_training_windows":len(windows["train"]),
             "input_tokens_in_distinct_windows":len(windows["train"])*a.context,
             "input_token_exposures":0,"supervised_tokens":0,"steps":0,"stages":[],
@@ -191,6 +233,7 @@ def train(a):
                  max(1,int(a.steps*STAGES[1][1])) if stage_index==1 else
                  max(1,a.steps-sum(max(1,int(a.steps*s[1])) for s in STAGES[:2])))
         start=time.monotonic();done=0
+        if hasattr(m,"set_training_stage"):m.set_training_stage(stage_index)
         m.train()
         for step in range(planned):
             if step and budget>0 and time.monotonic()-start>=budget*fraction:break
@@ -198,7 +241,7 @@ def train(a):
             if j==0 and report["steps"]:rng.shuffle(order)
             index=order[j]
             w=windows["train"][index]
-            row=torch.load(out/"targets"/f"{index:07d}.pt",weights_only=True,map_location="cpu")
+            row=torch.load(target_root(a)/"targets"/f"{index:07d}.pt",weights_only=True,map_location="cpu")
             if row["window"]!=meta["windows"]["train"][index]:raise ValueError("target cache row does not match tokens")
             w=w.to(a.device);row={k:v.to(a.device) for k,v in row.items() if k!="window"}
             progress=step/max(1,planned-1)
@@ -232,12 +275,15 @@ def train(a):
         val=validation()
         entry={"name":name,"steps":done,"planned_steps":planned,"weights":weights,
                "seconds":time.monotonic()-start,"validation":val}
+        if hasattr(m,"routing_report"):
+            entry["routing_mode"]="soft-full-bank" if stage_index==0 else "hard-active-bank"
+            entry["routing"]=m.routing_report()
         report["stages"].append(entry)
         if val["nll"]<best:
             best=val["nll"];report["best_validation"]=val;report["best_stage"]=name
             report["selected_step"]=report["steps"];report["selected_input_token_exposures"]=report["input_token_exposures"]
             # One selected FP32 checkpoint; no multi-GB optimizer checkpoints.
-            atomic_save({"config":asdict(c),"state":m.state_dict(),"teacher":TEACHER,
+            atomic_save({"config":asdict(c),"architecture":a.architecture,"state":m.state_dict(),"teacher":TEACHER,
                          "revision":REVISION,"selected_step":report["steps"],"selected_stage":name,
                          "validation":val},out/"student.pt")
             print(f"Selected checkpoint: {name} | validation PPL {val['perplexity']:.3f}",flush=True)
@@ -257,6 +303,7 @@ def file_sha256(path):
 
 def evaluate_models(a):
     meta,windows=load_data(a);out=a.output
+    if a.teacher_cache is not None:write_json(out/"shared-targets.json",meta)
     ckpt=out/"student.pt"
     if not ckpt.exists():raise FileNotFoundError("Student checkpoint unavailable")
     setup=SimpleNamespace(device=a.device,dtype=a.dtype,prompts=a.prompts,tokens=a.tokens,
@@ -265,7 +312,12 @@ def evaluate_models(a):
     if a.fast50:
         if not manifest_path.exists():make_manifest(list(CORE),50,a.seed+31,str(manifest_path))
         validate_manifest(read(manifest_path))
-    report={"status":"running","parameter_reduction":1-meta["counts"]["trainable_parameters"]/TEACHER_PARAMETERS,
+    report={"status":"running","architecture":a.architecture,"config":meta["config"],
+            "identity":{"teacher_revision":REVISION,"dtype":a.dtype,"gpu":torch.cuda.get_device_name(0),
+                        "test_windows":meta["windows"]["test"],"keep":a.keep,"context":a.context,
+                        "seed":a.seed,"decode_prompts":a.prompts,"decode_tokens":a.tokens,"decode_repeats":a.repeats,
+                        "max_context":a.max_context,"max_gen":a.max_gen},
+            "parameter_reduction":1-meta["counts"]["trainable_parameters"]/TEACHER_PARAMETERS,
             "counts":meta["counts"],"quality_protocol":"matched raw-prompt zero-shot; not published Qwen scores",
             "speed_protocol":"single-resident GPU, batch 1, same context, fixed greedy generation",
             "models":{}}
@@ -280,6 +332,19 @@ def evaluate_models(a):
             metrics["gpu"]["memory_note"]="single resident model, absolute peak includes model and runtime"
             metrics["text"]=text_samples(model,tok,{"text_tokens":a.text_tokens},setup)
         else:metrics["gpu_error"]="cache audit failed; speed and text generation not qualified"
+        if role=="student":
+            with torch.no_grad():
+                x=windows["test"][0][:,:-1].to(a.device)
+                state=model(x,use_cache=True,logits_to_keep=1).past_key_values
+                if hasattr(model,"routing_report"):metrics["routing"]=model.routing_report(state)
+                else:
+                    global_bytes=sum(sum(t.numel()*t.element_size() for t in cache)
+                                     for b,cache in zip(model.blocks,state.states) if b.global_attention)
+                    metrics["routing"]={"actual_global_kv_bytes":global_bytes,"cache_tokens":state.position,
+                                        "total_cache_bytes":model.cache_bytes(state),
+                                        "actual_delta_state_bytes":model.cache_bytes(state)-global_bytes,
+                                        "additional_packed_weight_bytes":0}
+                del state
         report["models"][role]=metrics
         write_json(out/"results.json",report)
         if a.fast50 and audit["passed"]:
@@ -291,12 +356,11 @@ def evaluate_models(a):
                                "parameters":TEACHER_PARAMETERS})
     del t;clean()
     payload=torch.load(ckpt,map_location="cpu",weights_only=True)
-    c=StudentSpec(**payload["config"])
-    if asdict(c)!=meta["config"] or payload["revision"]!=REVISION:raise ValueError("checkpoint identity mismatch")
-    s=StudentLM(c);s.load_state_dict(payload["state"],strict=True)
+    if payload["config"]!=meta["config"] or payload["revision"]!=REVISION:raise ValueError("checkpoint identity mismatch")
+    c,s=architecture_model(payload["config"]);s.load_state_dict(payload["state"],strict=True)
     del payload
     s=s.to(device=a.device,dtype=getattr(torch,a.dtype));s.eval()
-    eval_one(s,tok,"student",{"model":"ASLM-376M","revision":REVISION,"native":True,
+    eval_one(s,tok,"student",{"model":"ASLM-376M-"+a.architecture,"revision":REVISION,"native":True,
                               "checkpoint_id":file_sha256(ckpt),
                               "parameters":meta["counts"]["trainable_parameters"]})
     r=report["models"]["teacher"];d=report["models"]["student"]
@@ -317,8 +381,13 @@ def evaluate_models(a):
     print(json.dumps({k:v for k,v in report.items() if k!="models"},indent=2),flush=True)
 
 
-def main():
+def main(default_architecture="v17"):
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--teacher-cache",type=Path,help="reuse read-only targets from a completed prepare phase")
+    if default_architecture=="v18":
+        p.add_argument("--global-rank",type=int,choices=(16,24,32,40,48,56,64),default=48)
+        p.add_argument("--no-rope",action="store_true")
+        p.add_argument("--fixed-support",action="store_true")
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--phase",choices=("all","prepare","train","evaluate"),default="all")
     p.add_argument("--dtype",choices=("auto","float32","bfloat16"),default="auto")
@@ -343,6 +412,9 @@ def main():
     p.add_argument("--text-tokens",type=int,default=64)
     p.add_argument("--smoke",action="store_true")
     a=p.parse_args()
+    a.architecture=default_architecture
+    if a.teacher_cache is not None and a.teacher_cache.resolve()==a.output.resolve():
+        p.error("--teacher-cache must be a different completed prepare directory")
     if not torch.cuda.is_available():raise RuntimeError("A CUDA GPU is required")
     a.device="cuda:0";torch.cuda.set_device(0)
     if a.dtype=="auto":a.dtype="bfloat16" if (torch.cuda.get_device_capability(0)[0]>=8 and torch.cuda.is_bf16_supported()) else "float32"

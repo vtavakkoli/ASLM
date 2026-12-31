@@ -17,7 +17,7 @@ def tap_indices(layers):
 
 
 class StudentLM(DeltaSpectralLM):
-    def __init__(self, c):
+    def __init__(self, c, block_factory=Block):
         # Do not call DeltaSpectralLM.__init__: it allocates a dense vocab matrix.
         nn.Module.__init__(self)
         self.config = c
@@ -25,7 +25,7 @@ class StudentLM(DeltaSpectralLM):
         self.lift = nn.Linear(c.embedding_rank, c.dim, bias=False)
         nn.init.normal_(self.embed.weight, std=.02)
         nn.init.normal_(self.lift.weight, std=1 / math.sqrt(c.embedding_rank))
-        self.blocks = nn.ModuleList([Block(c, (i+1) % c.attention_every == 0 or i == c.layers-1)
+        self.blocks = nn.ModuleList([block_factory(c, (i+1) % c.attention_every == 0 or i == c.layers-1)
                                      for i in range(c.layers)])
         self.norm = Norm(c.dim)
         self.activation_checkpointing = False

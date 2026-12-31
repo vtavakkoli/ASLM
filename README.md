@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.17.0-7c3aed)](#v017--aslm-376m-native-student)
+[![Version](https://img.shields.io/badge/version-0.18.0-7c3aed)](#v018--global-delta-spectral-attention)
+[![V0.18 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v18-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v18-smoke.yml)
 [![V0.17 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v17-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v17-smoke.yml)
 [![ASLM-376M target](https://img.shields.io/badge/native%20student-376M-0ea5e9)](#v017--aslm-376m-native-student)
 [![V0.16 recovery checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v16-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v16-smoke.yml)
@@ -21,11 +22,13 @@
 
 ASLM investigates whether useful neural representations can be learned and computed in a sparse spectral domain, rather than only compressing a conventional dense model for storage. It is an independent model architecture; Qwen, DFlash and other pretrained targets are not required.
 
-## Latest: ASLM-376M
+## Latest: ASLM-376M Global Delta-Spectral
 
-**An independent 24-layer, 376,351,936-parameter native student** (assuming the pinned teacher's 248,320-row vocabulary), trained with a progressive cross-architecture distillation curriculum. An 80.001% parameter reduction versus the 1,881,825,088-parameter teacher is architectural, not a quantization or storage claim. GPU quality and throughput remain to be measured with the training campaign.
+**V0.18 has 375,173,056 trainable parameters**, with 18 native delta layers and six frequency-pair routed global attention layers. The default global rank is 48 of a 64-coordinate candidate bank, compared with V0.17's 96-coordinate heads. It halves logical global KV-cache storage without changing the model's depth. End-to-end GPU quality and throughput must be measured after progressive distillation.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_376M_Colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V18_Global_Spectral_Colab.ipynb)
+
+V0.17 remains available as a matched baseline: [V0.17 Colab](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_376M_Colab.ipynb).
 
 ## Versions
 
@@ -1562,3 +1565,51 @@ python -m aslm.v17_generate --checkpoint logs/v17-native-376m/student.pt \
 ```
 
 CPU numerical verification: `python -m unittest discover -s tests -p test_v17.py -v`; reproducible full-size count/cache audit: `python scripts/audit_v17.py` after editable installation.
+
+
+## V0.18 — Global Delta-Spectral Attention
+
+| Component | V0.17 | V0.18 default |
+|---|---:|---:|
+| Native delta layers | 18 | 18 |
+| Global attention layers | 6 | 6 |
+| Candidate head width | 96 | 64 |
+| Active attention/KV width | 96 | 48 |
+| FFN width | 4,288 | 4,288 |
+| Trainable parameters | 376,351,936 | 375,173,056 |
+| Reduction from pinned Qwen teacher | 80.001% | 80.063% |
+| Global KV BF16, 4,096 tokens, batch 1 | 36 MiB | 18 MiB |
+
+Each KV group learns shared scores for candidate coordinate pairs. Query heads in the same group select identical pairs; keys and values use that same support. Selected pairs preserve original rotary frequencies (rather than being renumbered). Soft full-bank representation training is followed by fixed-size hard top-k routing with straight-through score gradients, then low-LR consolidation. The support is learned at training time and deterministic across tokens at inference, which avoids stale or incompatible per-token cache supports. This is native head-coordinate selection, **not an FFT over the token axis**.
+
+Q/K/V weight rows and output columns are physically selected and prepacked for cached inference. Native GQA is attempted on supported CUDA half/BF16 GPUs; the fallback repeats temporary operands but not persistent KV state. The logical global cache reduction does not imply the same reduction in total GPU memory: FP32 recurrent state is retained and packed attention weights add runtime storage (about 49.5 MB FP32, 24.8 MB BF16 at the default rank). A separate positionless experiment removes explicit RoPE only from the six global layers; causal masking and ordered delta recurrence are retained. The fixed-support control uses the same rank but no trainable routing scores.
+
+All variants use the original V17 hard-label/teacher grouped-KL/relational KD objective, seed and data protocol. Reuse an immutable teacher target directory via `--teacher-cache`; this avoids retracing the teacher on every ablation. Train from fresh initialization for each variant and compare selected-step budgets, not merely nominal runtime limits.
+
+```bash
+git pull origin main
+python -m pip install -e '.[v18]'
+python -m nltk.downloader punkt_tab punkt
+python -m aslm.v18_config
+CUDA_VISIBLE_DEVICES=0 python -u -m aslm.v18_campaign --smoke --output logs/v18-smoke
+# Proceed only if smoke results.json status is completed.
+CUDA_VISIBLE_DEVICES=0 python -u -m aslm.v18_campaign --global-rank 48 \
+  --steps 7813 --train-windows 1024 --max-train-minutes 90 --output logs/v18-r48
+```
+
+Matched comparison (optional; each model requires its own training and evaluation, but teacher targets are shared):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -u -m aslm.v17_campaign --teacher-cache logs/v18-r48 \
+  --steps 7813 --train-windows 1024 --max-train-minutes 90 --output logs/v18-v17-control
+CUDA_VISIBLE_DEVICES=0 python -u -m aslm.v18_campaign --teacher-cache logs/v18-r48 --no-rope \
+  --steps 7813 --train-windows 1024 --max-train-minutes 90 --output logs/v18-no-rope
+CUDA_VISIBLE_DEVICES=0 python -u -m aslm.v18_campaign --teacher-cache logs/v18-r48 --fixed-support \
+  --steps 7813 --train-windows 1024 --max-train-minutes 90 --output logs/v18-fixed
+python scripts/compare_v18.py logs/v18-v17-control logs/v18-r48 logs/v18-no-rope logs/v18-fixed \
+  --output logs/v18-comparison.json
+```
+
+The V18 Colab notebook gates the full campaign on a full-size, actual-GPU smoke test, exports independent PPL/Fast50, generated text, GPU throughput, learned support, cache and packed-weight bytes, and automatically downloads a results-only ZIP. Optional V17/fixed-support/positionless control switches are off by default to limit GPU time. Time-limited runs are explicitly reported. Model checkpoint persistence to Drive is optional. No claim of improved accuracy or GPU throughput is made before real training and matched measurements.
+
+CPU tests: `python -m unittest discover -s tests -p test_v18.py -v`; full-size audit: `python scripts/audit_v18.py`. These test correctness, not CPU performance.
