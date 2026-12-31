@@ -1,0 +1,24 @@
+name: V0.17 native ASLM-376M
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/*17*'
+      - 'tests/test_v17.py'
+      - 'scripts/audit_v17.py'
+      - '.github/workflows/v17-smoke.yml'
+jobs:
+  numerical-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e .
+      - run: python -m aslm.v17_config
+      - run: python -m unittest discover -s tests -p test_v17.py -v
+      - run: python scripts/audit_v17.py
+      - run: python -m aslm.v17_campaign --help

@@ -1,6 +1,8 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.16.0-7c3aed)](https://github.com/vtavakkoli/ASLM#v016--forced-full-ffn-spectral-recovery-experimental)
+[![Version](https://img.shields.io/badge/version-0.17.0-7c3aed)](#v017--aslm-376m-native-student)
+[![V0.17 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v17-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v17-smoke.yml)
+[![ASLM-376M target](https://img.shields.io/badge/native%20student-376M-0ea5e9)](#v017--aslm-376m-native-student)
 [![V0.16 recovery checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v16-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v16-smoke.yml)
 [![V0.15 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v15-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v15-smoke.yml)
 [![V0.14 operator checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v14-smoke.yml)
@@ -18,6 +20,12 @@
 **A standalone causal language-model research platform for block-adaptive spectral computation, error-controlled inference and verified multi-token decoding.**
 
 ASLM investigates whether useful neural representations can be learned and computed in a sparse spectral domain, rather than only compressing a conventional dense model for storage. It is an independent model architecture; Qwen, DFlash and other pretrained targets are not required.
+
+## Latest: ASLM-376M
+
+**An independent 24-layer, 376,351,936-parameter native student** (assuming the pinned teacher's 248,320-row vocabulary), trained with a progressive cross-architecture distillation curriculum. An 80.001% parameter reduction versus the 1,881,825,088-parameter teacher is architectural, not a quantization or storage claim. GPU quality and throughput remain to be measured with the training campaign.
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_376M_Colab.ipynb)
 
 ## Versions
 
@@ -1504,3 +1512,53 @@ Use `--smoke-only` for the preflight alone. Monitor progress with
 Only the selected new weight checkpoint is retained after selection; previous
 runs are left untouched. This release adds CPU numerical regression tests;
 GPU behavior and quality must be confirmed on the target hardware.
+
+
+## V0.17 — ASLM-376M native student
+
+The V0.17 model replaces the entire decoder architecture with a native student, not a patch to a Qwen checkpoint. The teacher provides soft targets and token-relationship targets only. Its tokenizer is retained, and the student's vocabulary factors receive a sampled-PCA initialization from teacher embeddings.
+
+| Component | Trainable parameters (248,320 vocabulary) |
+|---|---:|
+| Shared factorized input/output vocabulary, rank 256 | 63,963,136 |
+| 24 native K32 spectral FFNs | 237,109,248 |
+| 18 rank-64 recurrent delta mixers | 57,509,568 |
+| 6 grouped-query attention mixers (RoPE) | 17,694,720 |
+| RMS normalization | 75,264 |
+| **Total** | **376,351,936** |
+
+The 1,536-wide residual stream uses compact half-width spectral projections directly in native coordinates, with no dense weight reconstruction. The 256-dimensional tied output head is a quality/expressivity tradeoff. The FFN width (4,288 at this vocabulary size) is calculated under a strict 20% teacher parameter budget. Every parameter is trainable; native spectral support is fixed, not learned in this experiment.
+
+### Progressive training
+
+| Stage | Hard CE | Grouped KL | Intermediate relation MSE | Learning rate |
+|---|---:|---:|---:|---|
+| Representation | 0.50 | 0.25 | 0.25 | 3e-4 → 2e-4 |
+| Distribution | 0.20 | 0.70 | 0.10 | 2e-4 → 8e-5 |
+| Consolidation | 0.45 | 0.50 | 0.05 | 8e-5 → 5e-5 |
+
+Teacher top-128 probabilities **plus the complementary tail mass** define a coarsened KL objective at temperature 2. Six equally spaced teacher/student layer taps compare normalized token-token Gram matrices, so different hidden widths are permitted. Separate official WikiText-103 splits provide training, validation and independent test windows. Cache teacher targets first; then unload the teacher. FP32 master parameters and AdamW; BF16 autocast on supported GPUs, FP32 on T4. The time limit is for optimizer steps, not corpus preparation, checkpointing or evaluation. A single validation-selected checkpoint is retained; time-limited runs are explicitly reported.
+
+### Run
+
+```bash
+git pull origin main
+python -m pip install -e '.[v17]'
+python -m nltk.downloader punkt_tab punkt
+python -m aslm.v17_config
+CUDA_VISIBLE_DEVICES=0 python -u -m aslm.v17_campaign --smoke --output logs/v17-smoke
+CUDA_VISIBLE_DEVICES=0 python -u -m aslm.v17_campaign \
+  --steps 7813 --train-windows 1024 --context 128 --keep 32 \
+  --max-train-minutes 90 --output logs/v17-native-376m
+```
+
+The smoke pass must finish with a successful cache audit before starting a full run. The default 7,813 steps target 1,000,064 input-token exposures (250,016 supervised suffix targets) across 1,024 distinct windows; the time budget may stop earlier. This is a feasibility pilot, not sufficient training for production-quality language understanding. Increase distinct corpus windows and training tokens for a serious quality experiment, and verify on a separate corpus/seed before claiming competitive performance.
+
+Results: `training.json` (learning curves, actual token counts and selected stage), `student.pt` (FP32 native student, no teacher weights), `results.json` (held-out PPL, cache audits, greedy GPU speed and five text samples), matched teacher/student Fast50 JSON files. The Colab notebook first runs a real-GPU smoke test, then full training and evaluation and automatically downloads a results-only ZIP. The checkpoint must be saved separately (optional Drive copy). GPU throughput is measured with one model resident at a time; the raw-prompt Fast50 subsets are not comparable to published full-suite instruct/thinking scores. No GPU acceleration or quality-preservation result is claimed before measurement.
+
+```bash
+python -m aslm.v17_generate --checkpoint logs/v17-native-376m/student.pt \
+  --prompt "Artificial intelligence is" --tokens 128 --device cuda:0
+```
+
+CPU numerical verification: `python -m unittest discover -s tests -p test_v17.py -v`; reproducible full-size count/cache audit: `python scripts/audit_v17.py` after editable installation.
