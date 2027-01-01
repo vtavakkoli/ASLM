@@ -1,0 +1,27 @@
+"""Generate from the native V19 checkpoint; only the teacher tokenizer is loaded."""
+import argparse
+import torch
+from .v19_config import TEACHER,REVISION,BUDGET
+from .v18_config import GlobalSpectralSpec,spectral_counts
+from .v18_model import GlobalSpectralLM
+from .v17_generate import complete
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--checkpoint",required=True);p.add_argument("--prompt",required=True)
+    p.add_argument("--tokens",type=int,default=128);p.add_argument("--device",default="cuda:0")
+    a=p.parse_args()
+    from transformers import AutoTokenizer
+    d=torch.device(a.device)
+    payload=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
+    c=GlobalSpectralSpec(**payload["config"])
+    if payload["revision"]!=REVISION or spectral_counts(c)["trainable_parameters"]>BUDGET:
+        raise ValueError("unexpected V19 checkpoint")
+    m=GlobalSpectralLM(c);m.load_state_dict(payload["state"],strict=True);del payload
+    m=m.to(device=d,dtype=torch.bfloat16 if d.type=="cuda" else torch.float32).eval()
+    tok=AutoTokenizer.from_pretrained(TEACHER,revision=REVISION,trust_remote_code=False)
+    print(a.prompt+complete(m,tok,a.prompt,a.tokens,d))
+
+
+if __name__=="__main__":main()

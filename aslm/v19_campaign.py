@@ -1,0 +1,352 @@
+"""9B teacher → 1.787B native global spectral student. CUDA, optional FSDP2."""
+import argparse
+from dataclasses import asdict
+import gc
+import json
+import math
+import os
+from pathlib import Path
+import random
+import time
+from types import SimpleNamespace
+import torch
+import torch.distributed as dist
+from torch.distributed.elastic.multiprocessing.errors import record
+from .v19_config import TEACHER,REVISION,TEACHER_PARAMETERS,TEACHER_LAYERS,TRANSFORMERS,BUDGET,make_spec
+from .v18_config import GlobalSpectralSpec,spectral_counts
+from .v18_model import GlobalSpectralLM
+from .v17_model import relations,tap_indices
+from .v17_kd import teacher_groups,losses
+from .v17_campaign import embedding_init,STAGES,file_sha256
+from .v14_campaign import corpus,heldout,cache_audit,speed,quality,compare_quality
+from .v14_ops import backbone
+from .v13_protocol import CORE,write_json
+from .v13_tasks import make_manifest,validate_manifest
+from .v16_colab import window_key,text_samples
+from .v16_campaign import atomic_save
+from .v12_train import setup,barrier
+
+
+def read(path):return json.loads(Path(path).read_text())
+
+
+def teacher(device):
+    import transformers
+    from transformers import AutoModelForCausalLM,AutoTokenizer
+    if transformers.__version__!=TRANSFORMERS:raise RuntimeError("pinned Transformers version required: "+TRANSFORMERS)
+    tok=AutoTokenizer.from_pretrained(TEACHER,revision=REVISION,trust_remote_code=False)
+    m=AutoModelForCausalLM.from_pretrained(TEACHER,revision=REVISION,dtype=torch.bfloat16,
+        device_map={"":str(device)},trust_remote_code=False).eval().requires_grad_(False)
+    if sum(p.numel() for p in m.parameters())!=TEACHER_PARAMETERS or len(backbone(m).layers)!=TEACHER_LAYERS:
+        raise RuntimeError("pinned text-only teacher architecture mismatch")
+    if getattr(m.config,"_commit_hash",None) not in (None,REVISION):raise RuntimeError("teacher revision mismatch")
+    return m,tok
+
+
+def fineweb(tok,count,context,seed):
+    from datasets import load_dataset
+    data=load_dataset("HuggingFaceFW/fineweb-edu","sample-10BT",split="train",streaming=True).shuffle(seed=seed,buffer_size=2048)
+    rows=[];buf=[];seen=set()
+    for doc in data:
+        buf.extend(tok.encode(doc["text"]+"\n",add_special_tokens=False))
+        while len(buf)>=context+1:
+            win=buf[:context+1];del buf[:context+1]
+            key=tuple(win)
+            if key in seen:continue
+            seen.add(key);rows.append(torch.tensor([win],dtype=torch.long))
+            if len(rows)%512==0:print(f"FineWeb windows {len(rows)}/{count}",flush=True)
+            if len(rows)==count:return rows
+    raise RuntimeError("insufficient FineWeb windows")
+
+
+def config_for(a,vocab):
+    return make_spec(vocab,global_rank=a.global_rank,rope=not a.no_rope,learned_support=not a.fixed_support)
+
+
+def identity(a):
+    return {k:getattr(a,k) for k in ("context","keep","topk","temperature","seed","train_windows",
+            "validation_windows","test_windows","train_corpus","global_rank","no_rope","fixed_support")}
+
+
+@torch.no_grad()
+def prepare(a,rank,world,device):
+    out=a.output
+    if rank==0:
+        if (out/"targets.json").exists():raise FileExistsError("completed teacher cache already exists")
+        out.mkdir(parents=True,exist_ok=True);(out/"targets").mkdir(exist_ok=True)
+    barrier(world)
+    m,tok=teacher(device)
+    vocab=m.get_output_embeddings().weight.shape[0];c=config_for(a,vocab)
+    if m.get_input_embeddings().weight.shape[0]!=vocab or len(tok)>vocab or a.topk>=vocab:raise ValueError("teacher vocabulary mismatch")
+    if rank==0:
+        print(f"Native student {spectral_counts(c)['trainable_parameters']:,} parameters; teacher cache ranks={world}",flush=True)
+        train=(fineweb(tok,a.train_windows,a.context,a.seed) if a.train_corpus=="fineweb-edu"
+               else corpus(tok,"train",a.train_windows,a.context,a.seed))
+        windows={"train":train,"validation":corpus(tok,"validation",a.validation_windows,a.context,a.seed+1),
+                 "test":corpus(tok,"test",a.test_windows,a.context,a.seed+2)}
+        hashes={k:[window_key(w) for w in rows] for k,rows in windows.items()}
+        for x,y in (("train","validation"),("train","test"),("validation","test")):
+            if set(hashes[x])&set(hashes[y]):raise ValueError("exact window overlap between splits")
+        atomic_save(windows,out/"windows.pt")
+        atomic_save(embedding_init(m,c.embedding_rank,a.seed),out/"embedding-init.pt")
+        write_json(out/"preparation.json",{"teacher":TEACHER,"revision":REVISION,"teacher_parameters":TEACHER_PARAMETERS,
+            "teacher_vocab":vocab,"config":asdict(c),"counts":spectral_counts(c),"settings":identity(a),"windows":hashes})
+    barrier(world)
+    windows=torch.load(out/"windows.pt",weights_only=True,map_location="cpu")
+    meta=read(out/"preparation.json");captures={}
+    taps=tap_indices(TEACHER_LAYERS)
+    def hook(i):
+        def capture(_,__,h):
+            if isinstance(h,tuple):h=h[0]
+            captures[i]=relations(h[:,-a.keep:]).detach()
+        return capture
+    handles=[backbone(m).layers[i].register_forward_hook(hook(i)) for i in taps]
+    start=time.monotonic();indices=range(rank,len(windows["train"]),world)
+    try:
+        for j,i in enumerate(indices,1):
+            w=windows["train"][i];captures.clear()
+            z=m(input_ids=w[:,:-1].to(device),use_cache=False,logits_to_keep=a.keep).logits
+            if z.shape!=(1,a.keep,vocab):raise ValueError("teacher logits shape mismatch")
+            ids,logp=teacher_groups(z,a.topk,a.temperature)
+            rel=torch.stack([captures[t] for t in taps],dim=1)
+            if not torch.isfinite(logp).all() or not torch.isfinite(rel).all():raise FloatingPointError("nonfinite teacher targets")
+            atomic_save({"window":meta["windows"]["train"][i],"ids":ids.cpu(),"logp":logp.cpu(),
+                         "relations":rel.to(torch.bfloat16).cpu()},out/"targets"/f"{i:07d}.pt")
+            if j%16==0 or j==len(indices):
+                print(f"Teacher rank {rank}: {j}/{len(indices)} | ETA {(len(indices)-j)*(time.monotonic()-start)/j:.0f}s",flush=True)
+    finally:
+        for h in handles:h.remove()
+    barrier(world)
+    if rank==0:
+        if sum(1 for _ in (out/"targets").glob("*.pt"))!=len(windows["train"]):raise RuntimeError("teacher cache incomplete")
+        write_json(out/"targets.json",{**meta,"status":"completed","relation_dtype":"bfloat16","logp_dtype":"float32"})
+    del m,tok,windows;gc.collect();torch.cuda.empty_cache()
+
+
+def load_data(a):
+    source=a.teacher_cache or a.output
+    meta=read(source/"targets.json")
+    if meta["revision"]!=REVISION or meta["teacher"]!=TEACHER or meta["teacher_parameters"]!=TEACHER_PARAMETERS:
+        raise ValueError("teacher cache identity mismatch")
+    # Routing variants can reuse the same teacher targets; other preparation settings must match.
+    for k,v in identity(a).items():
+        if k not in ("global_rank","no_rope","fixed_support") and meta["settings"][k]!=v:raise ValueError("cache mismatch: "+k)
+    windows=torch.load(source/"windows.pt",weights_only=True,map_location="cpu")
+    for name,rows in windows.items():
+        if [window_key(w) for w in rows]!=meta["windows"][name]:raise ValueError("data fingerprint mismatch")
+    c=config_for(a,meta["teacher_vocab"])
+    if c.embedding_rank!=meta["config"]["embedding_rank"]:raise ValueError("embedding cache mismatch")
+    return source,meta,windows,c
+
+
+def stage_steps(steps):
+    first=max(1,int(.2*steps));middle=max(1,int(.6*steps))
+    return (first,middle,max(1,steps-first-middle))
+
+
+def save_student(m,c,rank,world,out,step,val,name):
+    if world>1:
+        from torch.distributed.checkpoint.state_dict import get_model_state_dict,StateDictOptions
+        state=get_model_state_dict(m,options=StateDictOptions(full_state_dict=True,cpu_offload=True))
+    else:state=m.state_dict()
+    if rank==0:
+        # Portable weights only. Preserve routing scores and non-weight buffers;
+        # this is not an exact optimizer-resume checkpoint.
+        compact={k:(v.detach().to(device="cpu",dtype=torch.bfloat16) if v.is_floating_point() and
+                    ("weight" in k) else v.detach().cpu()) for k,v in state.items()}
+        atomic_save({"architecture":"v19","config":asdict(c),"state":compact,"teacher":TEACHER,
+            "revision":REVISION,"selected_step":step,"selected_stage":name,"validation":val,
+            "checkpoint_precision":"BF16 weights; FP32 routing scores"},out/"student.pt")
+        print(f"Selected {name} checkpoint at step {step}, PPL {val['perplexity']:.3f}",flush=True)
+    del state
+    barrier(world)
+
+
+def train(a,rank,world,device,*,tiny=False):
+    source,meta,windows,c=load_data(a);out=a.output
+    if rank==0:
+        out.mkdir(parents=True,exist_ok=True)
+        if (out/"student.pt").exists():raise FileExistsError("student already exists; choose new output")
+    barrier(world)
+    torch.manual_seed(a.seed);random.seed(a.seed)
+    m=GlobalSpectralLM(c);n=sum(p.numel() for p in m.parameters())
+    if n!=spectral_counts(c)["trainable_parameters"] or n>BUDGET:raise AssertionError("parameter budget mismatch")
+    m.embed.weight.data.copy_(torch.load(source/"embedding-init.pt",weights_only=True,map_location="cpu"))
+    m.activation_checkpointing=True
+    if world>1:
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard,MixedPrecisionPolicy
+        mesh=init_device_mesh("cuda",(world,))
+        # Keep gathered master parameters FP32; autocast large matmuls to BF16.
+        # This avoids rounding the learned frequency-score ordering in FSDP.
+        policy=MixedPrecisionPolicy(param_dtype=None,reduce_dtype=torch.float32)
+        for block in m.blocks:fully_shard(block,mesh=mesh,mp_policy=policy)
+        fully_shard(m,mesh=mesh,mp_policy=policy)
+    else:m.to(device)
+    opt=torch.optim.AdamW(m.parameters(),lr=STAGES[0][3],weight_decay=.01,foreach=False)
+    perstep=world*a.accumulation*a.context;planned=max(3,math.ceil(a.tokens/perstep))
+    if a.smoke:planned=3
+    report={"status":"running","teacher":TEACHER,"revision":REVISION,"config":asdict(c),"counts":spectral_counts(c),
+        "world_size":world,"tokens_per_step":perstep,"requested_tokens":a.tokens,"planned_steps":planned,
+        "distinct_training_input_tokens":len(windows["train"])*a.context,"steps":0,"input_token_exposures":0,
+        "supervised_tokens":0,"stages":[],"settings":identity(a),"checkpoint_note":"portable BF16 weights only"}
+    if rank==0:write_json(out/"training.json",report)
+    order=list(range(len(windows["train"])));rng=random.Random(a.seed);rng.shuffle(order)
+    start=time.monotonic();best=math.inf;cursor=0
+    def validate():
+        with torch.autocast(device_type=device.type,dtype=torch.bfloat16,enabled=device.type=="cuda"):
+            val=heldout(m,windows["validation"],device,a.keep)
+        m.train()
+        return val
+    report["initial_validation"]=validate()
+    for stage_index,((name,fraction,weights,lr0,lr1),limit) in enumerate(zip(STAGES,stage_steps(planned))):
+        m.set_training_stage(stage_index);m.train()
+        stamp=time.monotonic();done=0
+        for step in range(limit):
+            stop=step>0 and a.max_train_minutes>0 and time.monotonic()-stamp>=a.max_train_minutes*60*fraction
+            if world>1:
+                flag=torch.tensor(int(stop if rank==0 else False),device=device);dist.broadcast(flag,src=0);stop=bool(flag.item())
+            if stop:break
+            lr=lr0*(lr1/lr0)**(step/max(1,limit-1))
+            for g in opt.param_groups:g["lr"]=lr
+            opt.zero_grad(set_to_none=True);total_loss=0.
+            for j in range(a.accumulation):
+                # Every rank uses a different deterministic window; no rank
+                # diverges in number of FSDP collectives.
+                base=(cursor+j)*world
+                if base and base//len(order)!=(base-world)//len(order):rng.shuffle(order)
+                i=order[(base+rank)%len(order)]
+                w=windows["train"][i].to(device)
+                row=torch.load(source/"targets"/f"{i:07d}.pt",weights_only=True,map_location="cpu")
+                if row["window"]!=meta["windows"]["train"][i]:raise ValueError("cached target mismatch")
+                with torch.autocast(device_type=device.type,dtype=torch.bfloat16,enabled=device.type=="cuda"):
+                    result,features=m(w[:,:-1],logits_to_keep=a.keep,return_relations=True)
+                loss,_=losses(result.logits,w[:,1:][:,-a.keep:],features,row["ids"].to(device),
+                    row["logp"].to(device),row["relations"].to(device),a.temperature,weights)
+                if not torch.isfinite(loss):raise FloatingPointError("nonfinite distillation loss")
+                (loss/a.accumulation).backward();total_loss+=float(loss.detach())/a.accumulation
+            cursor+=a.accumulation
+            torch.nn.utils.clip_grad_norm_(m.parameters(),1.,error_if_nonfinite=True,foreach=False)
+            opt.step();done+=1;report["steps"]+=1
+            report["input_token_exposures"]+=perstep;report["supervised_tokens"]+=world*a.accumulation*a.keep
+            if done==1 or done%a.log_every==0 or done==limit:
+                elapsed=time.monotonic()-stamp;rate=done*perstep/max(elapsed,1e-6)
+                average=torch.tensor(total_loss,device=device)
+                if world>1:dist.all_reduce(average);average/=world
+                if rank==0:
+                    eta=(limit-done)*perstep/rate
+                    if a.max_train_minutes:eta=min(eta,max(0,a.max_train_minutes*60*fraction-elapsed))
+                    report["last"]={"stage":name,"steps":done,"loss":float(average),"lr":lr,"tokens_per_second":rate,"eta_seconds":eta}
+                    print(f"{name} {done}/{limit} | {report['input_token_exposures']:,} tokens | loss={float(average):.4f} | {rate:.1f} tok/s | ETA {eta:.0f}s",flush=True)
+                    write_json(out/"training.json",report)
+        opt.zero_grad(set_to_none=True);val=validate()
+        report["stages"].append({"name":name,"steps":done,"planned":limit,"validation":val,"seconds":time.monotonic()-stamp})
+        improved=val["nll"]<best
+        if world>1:
+            flag=torch.tensor(int(improved if rank==0 else False),device=device);dist.broadcast(flag,src=0);improved=bool(flag.item())
+        if improved:
+            best=val["nll"];report["selected_step"]=report["steps"];report["selected_stage"]=name
+            report["selected_input_token_exposures"]=report["input_token_exposures"]
+            save_student(m,c,rank,world,out,report["steps"],val,name)
+        if rank==0:write_json(out/"training.json",report)
+    report["status"]="completed" if report["steps"]>=planned else "time_limited"
+    report["elapsed_seconds"]=time.monotonic()-start
+    if rank==0:write_json(out/"training.json",report)
+    del m,opt;gc.collect()
+
+
+def evaluate(a,device):
+    source,meta,windows,c=load_data(a);out=a.output
+    ckpt=out/"student.pt";manifest=out/"fast50-manifest.json"
+    if a.fast50:
+        if not manifest.exists():make_manifest(list(CORE),50,a.seed+31,str(manifest))
+        validate_manifest(read(manifest))
+    setup=SimpleNamespace(device=str(device),dtype="bfloat16",prompts=a.prompts,tokens=a.decode_tokens,
+        repeats=a.repeats,max_context=a.max_context,max_gen=a.max_gen,output=out)
+    report={"status":"running","teacher":TEACHER,"revision":REVISION,"counts":spectral_counts(c),
+        "parameter_reduction":1-spectral_counts(c)["trainable_parameters"]/TEACHER_PARAMETERS,
+        "gpu":torch.cuda.get_device_name(device),"protocol":"same single-resident GPU, raw zero-shot Fast50","models":{}}
+    def one(m,tok,role,identity):
+        m.eval();audit=cache_audit(m,windows["test"],device,torch.bfloat16)
+        metrics={"lm":heldout(m,windows["test"],device,a.keep),"cache_audit":audit,
+            "parameters":sum(p.numel() for p in m.parameters())}
+        if audit["passed"]:
+            metrics["gpu"]=speed(m,windows["test"],setup)
+            metrics["text"]=text_samples(m,tok,{"text_tokens":a.decode_tokens},setup)
+            if role=="student":
+                with torch.no_grad():
+                    state=m(windows["test"][0][:,:-1].to(device),use_cache=True,logits_to_keep=1).past_key_values
+                    metrics["routing"]=m.routing_report(state)
+            if a.fast50:
+                try:quality(m,tok,identity,manifest,setup,f"{role}-fast50.json")
+                except Exception as exc:metrics["fast50_error"]=repr(exc)
+        report["models"][role]=metrics;write_json(out/"results.json",report)
+    t,tok=teacher(device);one(t,tok,"teacher",{"model":TEACHER,"revision":REVISION,"native":False,"parameters":TEACHER_PARAMETERS})
+    del t;gc.collect();torch.cuda.empty_cache()
+    payload=torch.load(ckpt,map_location="cpu",weights_only=True)
+    if payload["revision"]!=REVISION or payload["config"]!=asdict(c):raise ValueError("checkpoint identity mismatch")
+    m=GlobalSpectralLM(c);m.load_state_dict(payload["state"],strict=True);del payload
+    m=m.to(device=device,dtype=torch.bfloat16).eval()
+    one(m,tok,"student",{"model":"ASLM-1.787B-v19","revision":REVISION,"native":True,
+        "checkpoint_id":file_sha256(ckpt),"parameters":spectral_counts(c)["trainable_parameters"]})
+    r,s=report["models"]["teacher"],report["models"]["student"]
+    report["perplexity_ratio"]=s["lm"]["perplexity"]/r["lm"]["perplexity"]
+    report["speedup"]=s["gpu"]["tokens_per_second"]/r["gpu"]["tokens_per_second"] if "gpu" in r and "gpu" in s else None
+    if a.fast50 and all((out/f"{role}-fast50.json").exists() for role in ("teacher","student")):
+        try:report["fast50"]=compare_quality(read(out/"teacher-fast50.json"),read(out/"student-fast50.json"),.04)
+        except Exception as exc:report["fast50_error"]=repr(exc)
+    report["quality_preserving_speed_claim_eligible"]=bool(report.get("fast50",{}).get("passed") and
+        report["perplexity_ratio"]<=1.05 and report["speedup"] and report["speedup"]>1 and
+        r["gpu"]["repeat_stable"] and s["gpu"]["repeat_stable"])
+    report["status"]="completed" if r["cache_audit"]["passed"] and s["cache_audit"]["passed"] and (not a.fast50 or "fast50" in report) else "partial"
+    write_json(out/"results.json",report)
+    print("RESULT",report["status"],"PPL ratio",report["perplexity_ratio"],"speedup",report["speedup"],flush=True)
+
+
+@record
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--phase",choices=("prepare","train","evaluate"),required=True)
+    p.add_argument("--output",type=Path,required=True);p.add_argument("--teacher-cache",type=Path)
+    p.add_argument("--tokens",type=int,default=10_000_000);p.add_argument("--context",type=int,default=256)
+    p.add_argument("--keep",type=int,default=64);p.add_argument("--topk",type=int,default=256)
+    p.add_argument("--temperature",type=float,default=2.);p.add_argument("--seed",type=int,default=42)
+    p.add_argument("--train-windows",type=int,default=8192);p.add_argument("--validation-windows",type=int,default=16)
+    p.add_argument("--test-windows",type=int,default=50);p.add_argument("--train-corpus",choices=("fineweb-edu","wikitext103"),default="fineweb-edu")
+    p.add_argument("--global-rank",type=int,choices=(32,48,64,80,96),default=64)
+    p.add_argument("--no-rope",action="store_true");p.add_argument("--fixed-support",action="store_true")
+    p.add_argument("--max-train-minutes",type=float,default=180);p.add_argument("--accumulation",type=int,default=1)
+    p.add_argument("--threads",type=int,default=4);p.add_argument("--log-every",type=int,default=10)
+    p.add_argument("--fast50",action=argparse.BooleanOptionalAction,default=True)
+    p.add_argument("--prompts",type=int,default=5);p.add_argument("--decode-tokens",type=int,default=64)
+    p.add_argument("--repeats",type=int,default=2);p.add_argument("--max-context",type=int,default=2048)
+    p.add_argument("--max-gen",type=int,default=256);p.add_argument("--smoke",action="store_true")
+    a=p.parse_args()
+    if a.smoke:
+        a.context=32;a.keep=8;a.topk=16;a.train_windows=max(2,int(os.environ.get("WORLD_SIZE","1")))
+        # Keep smoke data geometry consistent across prepare/train/evaluate:
+        # launch all phases with a common --train-windows >= world; default 8.
+        a.train_windows=8;a.validation_windows=2;a.test_windows=2;a.train_corpus="wikitext103"
+        a.max_train_minutes=0;a.accumulation=1;a.fast50=False;a.prompts=1;a.decode_tokens=8;a.repeats=1
+    if not 1<=a.keep<=a.context or a.context<12 or min(a.tokens,a.train_windows,a.validation_windows,a.test_windows,
+        a.topk,a.accumulation,a.threads,a.log_every,a.prompts,a.decode_tokens,a.repeats)<1 or a.temperature<=0 or a.max_train_minutes<0:
+        p.error("invalid geometry or budget")
+    if not torch.cuda.is_available():raise RuntimeError("CUDA GPU required")
+    rank,world,device=setup("cuda",a.threads)
+    try:
+        if torch.cuda.get_device_capability(device)[0]<8 or not torch.cuda.is_bf16_supported():raise RuntimeError("native BF16 GPU required")
+        gib=torch.cuda.get_device_properties(device).total_memory/2**30
+        if a.phase=="train" and world==1 and gib<38:raise RuntimeError("1.8B AdamW requires a 40GB+ GPU or sharded multi-GPU training")
+        if a.phase in ("prepare","evaluate") and gib<21:raise RuntimeError("9B BF16 teacher requires a 24GB-class GPU or larger")
+        if a.phase=="evaluate" and world!=1:raise RuntimeError("evaluation must run on one GPU")
+        if a.phase=="train" and a.train_windows<world:raise ValueError("training windows must cover all ranks")
+        if a.phase=="prepare":
+            if a.teacher_cache is not None:p.error("prepare cannot reuse --teacher-cache")
+            prepare(a,rank,world,device)
+        elif a.phase=="train":train(a,rank,world,device)
+        else:evaluate(a,device)
+    finally:
+        if world>1:dist.destroy_process_group()
+
+
+if __name__=="__main__":main()

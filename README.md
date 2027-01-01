@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.18.0-7c3aed)](#v018--global-delta-spectral-attention)
+[![Version](https://img.shields.io/badge/version-0.19.0-7c3aed)](#v019--aslm-1787b-from-qwen35-9b)
+[![V0.19 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v19-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v19-smoke.yml)
 [![V0.18 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v18-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v18-smoke.yml)
 [![V0.17 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v17-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v17-smoke.yml)
 [![ASLM-376M target](https://img.shields.io/badge/native%20student-376M-0ea5e9)](#v017--aslm-376m-native-student)
@@ -22,13 +23,13 @@
 
 ASLM investigates whether useful neural representations can be learned and computed in a sparse spectral domain, rather than only compressing a conventional dense model for storage. It is an independent model architecture; Qwen, DFlash and other pretrained targets are not required.
 
-## Latest: ASLM-376M Global Delta-Spectral
+## Latest: ASLM-1.787B — native student of Qwen3.5-9B
 
-**V0.18 has 375,173,056 trainable parameters**, with 18 native delta layers and six frequency-pair routed global attention layers. The default global rank is 48 of a 64-coordinate candidate bank, compared with V0.17's 96-coordinate heads. It halves logical global KV-cache storage without changing the model's depth. End-to-end GPU quality and throughput must be measured after progressive distillation.
+**V0.19** scales global Delta-Spectral to 32 blocks, 3,072 hidden dimensions and a 768-dimensional factorized vocabulary. The pinned Qwen3.5-9B **text-only** causal LM has 8,953,803,264 parameters; the native student has 1,786,978,176 (80.042% fewer). The model is designed for larger-quality experiments with parallel teacher target extraction and sharded FSDP2 distillation. GPU training and quality are not yet established.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V18_Global_Spectral_Colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V19_9B_Colab.ipynb)
 
-V0.17 remains available as a matched baseline: [V0.17 Colab](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_376M_Colab.ipynb).
+V0.18 remains available: [375M global spectral Colab](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V18_Global_Spectral_Colab.ipynb).
 
 ## Versions
 
@@ -1613,3 +1614,45 @@ python scripts/compare_v18.py logs/v18-v17-control logs/v18-r48 logs/v18-no-rope
 The V18 Colab notebook gates the full campaign on a full-size, actual-GPU smoke test, exports independent PPL/Fast50, generated text, GPU throughput, learned support, cache and packed-weight bytes, and automatically downloads a results-only ZIP. Optional V17/fixed-support/positionless control switches are off by default to limit GPU time. Time-limited runs are explicitly reported. Model checkpoint persistence to Drive is optional. No claim of improved accuracy or GPU throughput is made before real training and matched measurements.
 
 CPU tests: `python -m unittest discover -s tests -p test_v18.py -v`; full-size audit: `python scripts/audit_v18.py`. These test correctness, not CPU performance.
+
+
+## V0.19 — ASLM-1.787B from Qwen3.5-9B
+
+Pinned teacher: [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B/tree/c202236235762e1c871ad0ccb60c8ee5ba337b9a), revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a`, Transformers 5.16.1. The repository has multimodal weights, but the parameter budget uses the text-only `AutoModelForCausalLM` (8,953,803,264 parameters, verified using the official config on the meta device), not the vision tower.
+
+| Component | V0.18 | V0.19 |
+|---|---:|---:|
+| Native parameters | 375,173,056 | 1,786,978,176 |
+| Blocks | 24 | 32 |
+| Hidden dimension | 1,536 | 3,072 |
+| Vocabulary factor rank | 256 | 768 |
+| Delta layers | 18 | 24 |
+| Global spectral layers | 6 | 8 |
+| Candidate → active head width | 64 → 48 | 96 → 64 |
+| FFN width | 4,288 | 8,576 |
+| BF16 parameter bytes | 0.75 GB | 3.57 GB |
+
+The wider student uses native K32 FFN and delta projections, learned global frequency-pair routing, and the same grouped KL + hard CE + six relational taps as V18. The cached teacher has top-256 logits plus a tail bucket (FP32 log probabilities) and BF16 token-relation targets. FineWeb-Edu streamed educational web text is the default training corpus; WikiText-103 has separate validation/test splits. A 10M exposure pilot is not sufficient to guarantee competitive quality. Default 8,192 distinct 256-token windows provide about 2.1M distinct-window input tokens; repeated exposure and supervised suffix token counts are reported separately.
+
+### Hardware and running
+
+Requirements: native-BF16 CUDA, 24GB-class GPU per teacher replica; FSDP2 student training on at least four 24GB GPUs is recommended, or one 40GB/80GB GPU with activation checkpointing. T4 is not appropriate for this 9B BF16 experiment. Model storage alone is ~19GB for downloaded teacher files and ~3.57GB for one selected BF16 student checkpoint. Optimizer/master parameter/gradient arrays are estimated at 28.59GB before sharding and other allocations. FSDP uses FP32 gathered parameters and BF16 autocast to keep frequency-score ordering consistent. GPU feasibility must be confirmed by smoke.
+
+```bash
+git pull origin main
+python -m pip install -e '.[v19]'
+python -m nltk.downloader punkt_tab punkt
+python -m aslm.v19_config
+
+# Choose only your already-allocated, idle physical GPUs.
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+RUN=logs/aslm-v19-$(date +%Y%m%d-%H%M%S)
+nohup python -u scripts/launch_v19.py --workers 8 --prepare-workers 8 --output "$RUN" -- \
+  --tokens 10000000 --train-windows 8192 --max-train-minutes 180 \
+  > "${RUN}.launch.log" 2>&1 &
+tail -F "${RUN}.launch.log"
+```
+
+The launcher runs a full-size **three-update GPU smoke** with the actual teacher/student first, then starts the pilot only if the cache/numerical evaluation passes. Teacher extraction is parallel across independent replicas, model training uses FSDP2 sharding, and evaluation uses one GPU with each model resident separately. Add `--smoke-only` before the `--` separator for only the preflight. Run with `--workers 1` on a 40GB+ native-BF16 GPU (A100/H100 class). Training time cap applies to optimizer stages only; preparation, saving and evaluation are extra. Only the validation-selected BF16 portable checkpoint is retained; optimizer state is not saved and exact interrupted training resume is not provided. The teacher cache can be reused with `--teacher-cache` in individual train/evaluate commands.
+
+The Colab notebook checks VRAM/BF16, runs the same smoke and pilot, and downloads a ZIP of results/logs automatically. The checkpoint may be copied separately to Drive. Fast50 is the six-standard-benchmark raw-prompt subset, not published full-suite instruct/thinking scores. Actual GPU quality/speed and distributed training are pending; CPU tests verify the exact meta model parameter count and a miniature distillation, cached-decoding and checkpoint path.
