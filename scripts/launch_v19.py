@@ -65,6 +65,7 @@ def main():
         # Only retire heavy artifacts in the just-created successful smoke.
         for name in ("student.pt","windows.pt","embedding-init.pt"):(smoke/name).unlink(missing_ok=True)
         shutil.rmtree(smoke/"targets",ignore_errors=True)
+        shutil.rmtree(smoke/"layer-init",ignore_errors=True)
         status["status"]="smoke_only" if a.smoke_only else run(root/"native-1.787b",False)
     except BaseException as exc:
         status["status"]="failed";status["error"]=repr(exc);raise

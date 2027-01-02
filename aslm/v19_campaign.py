@@ -59,8 +59,29 @@ def fineweb(tok,count,context,seed):
     raise RuntimeError("insufficient FineWeb windows")
 
 
+def architecture(a):
+    return getattr(a,"architecture","v19")
+
+
 def config_for(a,vocab):
-    return make_spec(vocab,global_rank=a.global_rank,rope=not a.no_rope,learned_support=not a.fixed_support)
+    factory=make_spec
+    if architecture(a)=="v191":
+        from .v191_model import make_spec as factory
+    return factory(vocab,global_rank=a.global_rank,rope=not a.no_rope,learned_support=not a.fixed_support)
+
+
+def model_for(a,c):
+    if architecture(a)=="v191":
+        from .v191_model import AllSpectralLM
+        return AllSpectralLM(c)
+    return GlobalSpectralLM(c)
+
+
+def counts_for(a,c):
+    if architecture(a)=="v191":
+        from .v191_model import counts
+        return counts(c)
+    return spectral_counts(c)
 
 
 def identity(a):
@@ -79,7 +100,7 @@ def prepare(a,rank,world,device):
     vocab=m.get_output_embeddings().weight.shape[0];c=config_for(a,vocab)
     if m.get_input_embeddings().weight.shape[0]!=vocab or len(tok)>vocab or a.topk>=vocab:raise ValueError("teacher vocabulary mismatch")
     if rank==0:
-        print(f"Native student {spectral_counts(c)['trainable_parameters']:,} parameters; teacher cache ranks={world}",flush=True)
+        print(f"Native student {counts_for(a,c)['trainable_parameters']:,} parameters; teacher cache ranks={world}",flush=True)
         train=(fineweb(tok,a.train_windows,a.context,a.seed) if a.train_corpus=="fineweb-edu"
                else corpus(tok,"train",a.train_windows,a.context,a.seed))
         windows={"train":train,"validation":corpus(tok,"validation",a.validation_windows,a.context,a.seed+1),
@@ -88,9 +109,15 @@ def prepare(a,rank,world,device):
         for x,y in (("train","validation"),("train","test"),("validation","test")):
             if set(hashes[x])&set(hashes[y]):raise ValueError("exact window overlap between splits")
         atomic_save(windows,out/"windows.pt")
-        atomic_save(embedding_init(m,c.embedding_rank,a.seed),out/"embedding-init.pt")
+        initialization={}
+        if architecture(a)=="v191":
+            from .v191_init import initialize
+            initialization=initialize(m,c,out,a.seed)
+        else:
+            atomic_save(embedding_init(m,c.embedding_rank,a.seed),out/"embedding-init.pt")
         write_json(out/"preparation.json",{"teacher":TEACHER,"revision":REVISION,"teacher_parameters":TEACHER_PARAMETERS,
-            "teacher_vocab":vocab,"config":asdict(c),"counts":spectral_counts(c),"settings":identity(a),"windows":hashes})
+            "teacher_vocab":vocab,"config":asdict(c),"counts":counts_for(a,c),"architecture":architecture(a),
+            "initialization":initialization,"settings":identity(a),"windows":hashes})
     barrier(world)
     windows=torch.load(out/"windows.pt",weights_only=True,map_location="cpu")
     meta=read(out/"preparation.json");captures={}
@@ -126,6 +153,7 @@ def prepare(a,rank,world,device):
 def load_data(a):
     source=a.teacher_cache or a.output
     meta=read(source/"targets.json")
+    if meta.get("architecture","v19")!=architecture(a):raise ValueError("teacher initialization architecture mismatch")
     if meta["revision"]!=REVISION or meta["teacher"]!=TEACHER or meta["teacher_parameters"]!=TEACHER_PARAMETERS:
         raise ValueError("teacher cache identity mismatch")
     # Routing variants can reuse the same teacher targets; other preparation settings must match.
@@ -144,7 +172,7 @@ def stage_steps(steps):
     return (first,middle,max(1,steps-first-middle))
 
 
-def save_student(m,c,rank,world,out,step,val,name):
+def save_student(m,c,rank,world,out,step,val,name,arch="v19"):
     if world>1:
         from torch.distributed.checkpoint.state_dict import get_model_state_dict,StateDictOptions
         state=get_model_state_dict(m,options=StateDictOptions(full_state_dict=True,cpu_offload=True))
@@ -154,7 +182,7 @@ def save_student(m,c,rank,world,out,step,val,name):
         # this is not an exact optimizer-resume checkpoint.
         compact={k:(v.detach().to(device="cpu",dtype=torch.bfloat16) if v.is_floating_point() and
                     ("weight" in k) else v.detach().cpu()) for k,v in state.items()}
-        atomic_save({"architecture":"v19","config":asdict(c),"state":compact,"teacher":TEACHER,
+        atomic_save({"architecture":arch,"config":asdict(c),"state":compact,"teacher":TEACHER,
             "revision":REVISION,"selected_step":step,"selected_stage":name,"validation":val,
             "checkpoint_precision":"BF16 weights; FP32 routing scores"},out/"student.pt")
         print(f"Selected {name} checkpoint at step {step}, PPL {val['perplexity']:.3f}",flush=True)
@@ -169,9 +197,14 @@ def train(a,rank,world,device,*,tiny=False):
         if (out/"student.pt").exists():raise FileExistsError("student already exists; choose new output")
     barrier(world)
     torch.manual_seed(a.seed);random.seed(a.seed)
-    m=GlobalSpectralLM(c);n=sum(p.numel() for p in m.parameters())
-    if n!=spectral_counts(c)["trainable_parameters"] or n>BUDGET:raise AssertionError("parameter budget mismatch")
-    m.embed.weight.data.copy_(torch.load(source/"embedding-init.pt",weights_only=True,map_location="cpu"))
+    m=model_for(a,c);n=sum(p.numel() for p in m.parameters())
+    if n!=counts_for(a,c)["trainable_parameters"] or n>BUDGET:raise AssertionError("parameter budget mismatch")
+    if architecture(a)=="v191":
+        from .v191_init import restore
+        restore(m,source)
+        if rank==0:write_json(out/"architecture.json",m.architecture_report())
+    else:
+        m.embed.weight.data.copy_(torch.load(source/"embedding-init.pt",weights_only=True,map_location="cpu"))
     m.activation_checkpointing=True
     if world>1:
         from torch.distributed.device_mesh import init_device_mesh
@@ -183,10 +216,11 @@ def train(a,rank,world,device,*,tiny=False):
         for block in m.blocks:fully_shard(block,mesh=mesh,mp_policy=policy)
         fully_shard(m,mesh=mesh,mp_policy=policy)
     else:m.to(device)
-    opt=torch.optim.AdamW(m.parameters(),lr=STAGES[0][3],weight_decay=.01,foreach=False)
+    opt=torch.optim.AdamW(m.parameters(),lr=STAGES[0][3],weight_decay=.01,
+                         foreach=False,fused=(architecture(a)=="v191" and world==1 and device.type=="cuda"))
     perstep=world*a.accumulation*a.context;planned=max(3,math.ceil(a.tokens/perstep))
     if a.smoke:planned=3
-    report={"status":"running","teacher":TEACHER,"revision":REVISION,"config":asdict(c),"counts":spectral_counts(c),
+    report={"status":"running","teacher":TEACHER,"revision":REVISION,"config":asdict(c),"counts":counts_for(a,c),"architecture":architecture(a),
         "world_size":world,"tokens_per_step":perstep,"requested_tokens":a.tokens,"planned_steps":planned,
         "distinct_training_input_tokens":len(windows["train"])*a.context,"steps":0,"input_token_exposures":0,
         "supervised_tokens":0,"stages":[],"settings":identity(a),"checkpoint_note":"portable BF16 weights only"}
@@ -207,7 +241,10 @@ def train(a,rank,world,device,*,tiny=False):
             if world>1:
                 flag=torch.tensor(int(stop if rank==0 else False),device=device);dist.broadcast(flag,src=0);stop=bool(flag.item())
             if stop:break
-            lr=lr0*(lr1/lr0)**(step/max(1,limit-1))
+            progress=step/max(1,limit-1)
+            if architecture(a)=="v191":
+                m.set_training_progress(stage_index,progress)
+            lr=lr0*(lr1/lr0)**progress
             for g in opt.param_groups:g["lr"]=lr
             opt.zero_grad(set_to_none=True);total_loss=0.
             for j in range(a.accumulation):
@@ -247,7 +284,7 @@ def train(a,rank,world,device,*,tiny=False):
         if improved:
             best=val["nll"];report["selected_step"]=report["steps"];report["selected_stage"]=name
             report["selected_input_token_exposures"]=report["input_token_exposures"]
-            save_student(m,c,rank,world,out,report["steps"],val,name)
+            save_student(m,c,rank,world,out,report["steps"],val,name,architecture(a))
         if rank==0:write_json(out/"training.json",report)
     report["status"]="completed" if report["steps"]>=planned else "time_limited"
     report["elapsed_seconds"]=time.monotonic()-start
@@ -263,15 +300,26 @@ def evaluate(a,device):
         validate_manifest(read(manifest))
     setup=SimpleNamespace(device=str(device),dtype="bfloat16",prompts=a.prompts,tokens=a.decode_tokens,
         repeats=a.repeats,max_context=a.max_context,max_gen=a.max_gen,output=out)
-    report={"status":"running","teacher":TEACHER,"revision":REVISION,"counts":spectral_counts(c),
-        "parameter_reduction":1-spectral_counts(c)["trainable_parameters"]/TEACHER_PARAMETERS,
+    report={"status":"running","teacher":TEACHER,"revision":REVISION,"counts":counts_for(a,c),"architecture":architecture(a),
+        "parameter_reduction":1-counts_for(a,c)["trainable_parameters"]/TEACHER_PARAMETERS,
         "gpu":torch.cuda.get_device_name(device),"protocol":"same single-resident GPU, raw zero-shot Fast50","models":{}}
     def one(m,tok,role,identity):
-        m.eval();audit=cache_audit(m,windows["test"],device,torch.bfloat16)
+        m.eval()
+        precision_audit=None
+        if role=="student" and architecture(a)=="v191":
+            from .v191_audit import dual_audit
+            precision_audit=dual_audit(m,windows["test"],device)
+            audit=dict(precision_audit["precisions"]["bfloat16"])
+            audit["passed"]=precision_audit["passed"]
+            write_json(out/"precision-audit.json",precision_audit)
+        else:
+            audit=cache_audit(m,windows["test"],device,torch.bfloat16)
         metrics={"lm":heldout(m,windows["test"],device,a.keep),"cache_audit":audit,
             "parameters":sum(p.numel() for p in m.parameters())}
+        if precision_audit is not None:metrics["precision_audit"]=precision_audit
         if audit["passed"]:
             metrics["gpu"]=speed(m,windows["test"],setup)
+            metrics["gpu"]["memory_note"]="single resident model; absolute peak includes model and runtime"
             metrics["text"]=text_samples(m,tok,{"text_tokens":a.decode_tokens},setup)
             if role=="student":
                 with torch.no_grad():
@@ -285,10 +333,11 @@ def evaluate(a,device):
     del t;gc.collect();torch.cuda.empty_cache()
     payload=torch.load(ckpt,map_location="cpu",weights_only=True)
     if payload["revision"]!=REVISION or payload["config"]!=asdict(c):raise ValueError("checkpoint identity mismatch")
-    m=GlobalSpectralLM(c);m.load_state_dict(payload["state"],strict=True);del payload
-    m=m.to(device=device,dtype=torch.bfloat16).eval()
-    one(m,tok,"student",{"model":"ASLM-1.787B-v19","revision":REVISION,"native":True,
-        "checkpoint_id":file_sha256(ckpt),"parameters":spectral_counts(c)["trainable_parameters"]})
+    if payload.get("architecture","v19")!=architecture(a):raise ValueError("student architecture mismatch")
+    m=model_for(a,c);m.load_state_dict(payload["state"],strict=True);del payload
+    m=m.to(device=device,dtype=torch.float32 if architecture(a)=="v191" else torch.bfloat16).eval()
+    one(m,tok,"student",{"model":"ASLM-1.785B-v191" if architecture(a)=="v191" else "ASLM-1.787B-v19",
+        "revision":REVISION,"native":True,"checkpoint_id":file_sha256(ckpt),"parameters":counts_for(a,c)["trainable_parameters"]})
     r,s=report["models"]["teacher"],report["models"]["student"]
     report["perplexity_ratio"]=s["lm"]["perplexity"]/r["lm"]["perplexity"]
     report["speedup"]=s["gpu"]["tokens_per_second"]/r["gpu"]["tokens_per_second"] if "gpu" in r and "gpu" in s else None
@@ -301,12 +350,15 @@ def evaluate(a,device):
     report["status"]="completed" if r["cache_audit"]["passed"] and s["cache_audit"]["passed"] and (not a.fast50 or "fast50" in report) else "partial"
     write_json(out/"results.json",report)
     print("RESULT",report["status"],"PPL ratio",report["perplexity_ratio"],"speedup",report["speedup"],flush=True)
+    if architecture(a)=="v191" and report["status"]!="completed":
+        raise RuntimeError("V191 evaluation incomplete; inspect results.json and precision-audit.json")
 
 
 @record
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--phase",choices=("prepare","train","evaluate"),required=True)
+    p.add_argument("--architecture",choices=("v19","v191"),default="v19")
     p.add_argument("--output",type=Path,required=True);p.add_argument("--teacher-cache",type=Path)
     p.add_argument("--tokens",type=int,default=10_000_000);p.add_argument("--context",type=int,default=256)
     p.add_argument("--keep",type=int,default=64);p.add_argument("--topk",type=int,default=256)
@@ -333,6 +385,9 @@ def main():
         p.error("invalid geometry or budget")
     if not torch.cuda.is_available():raise RuntimeError("CUDA GPU required")
     rank,world,device=setup("cuda",a.threads)
+    if architecture(a)=="v191":
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32=False
     try:
         if torch.cuda.get_device_capability(device)[0]<8 or not torch.cuda.is_bf16_supported():raise RuntimeError("native BF16 GPU required")
         gib=torch.cuda.get_device_properties(device).total_memory/2**30

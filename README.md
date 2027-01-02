@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.19.0-7c3aed)](#v019--aslm-1787b-from-qwen35-9b)
+[![Version](https://img.shields.io/badge/version-0.19.1-7c3aed)](#v0191--all-spectral-a100)
+[![V0.19.1 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v191-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v191-smoke.yml)
 [![V0.19 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v19-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v19-smoke.yml)
 [![V0.18 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v18-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v18-smoke.yml)
 [![V0.17 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v17-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v17-smoke.yml)
@@ -23,7 +24,27 @@
 
 ASLM investigates whether useful neural representations can be learned and computed in a sparse spectral domain, rather than only compressing a conventional dense model for storage. It is an independent model architecture; Qwen, DFlash and other pretrained targets are not required.
 
-## Latest: ASLM-1.787B — native student of Qwen3.5-9B
+## V0.19.1 — All-Spectral A100
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V191_A100_Colab.ipynb)
+
+**32 native spectral decoder blocks:** 24 Delta-Spectral and 8 Global-Spectral, preserving the 9B teacher depth and the V19 student geometry (3,072 hidden, 8,576 FFN). The beta/decay gates now also operate on compact frequency support. The analytical parameter count is **1,785,208,704**, about **80.06% fewer** than the pinned text-only teacher. The tied factorized vocabulary remains separate from the decoder. Global output banks are spectral coefficients; no full spatial projection is reconstructed.
+
+The V19 A100 smoke failed numerical cache verification (2/10). V19.1 addresses precision drift with FP32 residual/state, beta/decay gates, RoPE and attention, and BF16 major projections. The audit compares full-prefix and incremental logits at both FP32 and mixed BF16, retains the original RMS limits (0.003/0.025), traces the first failed position across every block/mixer, and checks chunk continuations. **The fix is experimental until the A100 gate passes.** It does not assert teacher-token equivalence.
+
+Teacher initialization transfers a common embedding subspace into a tied PCA/DCT lift, and initializes every corresponding FFN via energy-selected teacher channels and block-DCT coefficients. Mixer parameters remain native random because their geometry differs. Spectral head support is annealed during the representation stage; checkpoint selection evaluates deployed hard support. A 10M-exposure distillation starts only after the actual full-size smoke passes. The Colab 120-minute optimizer cap is optional and may stop early; set TRAIN_MINUTES=0 to attempt the full exposure budget.
+
+Single A100 40/80GB or H100, high-RAM Colab, sufficient disk for teacher, initialization and one student checkpoint. The notebook automatically exports JSON/log ZIPs on completion or caught failure. Example for an allocated A100 on a terminal:
+
+```bash
+python -m pip install -e '.[v19]'
+python -m nltk.downloader punkt_tab punkt
+python scripts/launch_v19.py --workers 1 --output logs/v191-a100 -- --architecture v191 --tokens 10000000 --train-windows 8192 --context 256 --keep 64 --accumulation 4 --max-train-minutes 120
+```
+
+The six matched Fast50 subsets, held-out perplexity, generated text, and GPU throughput are measured after the smoke. No accuracy or acceleration claim is made before those tests pass.
+
+## Previous: ASLM-1.787B — native student of Qwen3.5-9B
 
 **V0.19** scales global Delta-Spectral to 32 blocks, 3,072 hidden dimensions and a 768-dimensional factorized vocabulary. The pinned Qwen3.5-9B **text-only** causal LM has 8,953,803,264 parameters; the native student has 1,786,978,176 (80.042% fewer). The model is designed for larger-quality experiments with parallel teacher target extraction and sharded FSDP2 distillation. GPU training and quality are not yet established.
 

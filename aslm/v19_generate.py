@@ -16,9 +16,19 @@ def main():
     d=torch.device(a.device)
     payload=torch.load(a.checkpoint,map_location="cpu",weights_only=True)
     c=GlobalSpectralSpec(**payload["config"])
-    if payload["revision"]!=REVISION or spectral_counts(c)["trainable_parameters"]>BUDGET:
+    arch=payload.get("architecture","v19")
+    if arch=="v191":
+        from .v191_model import AllSpectralLM,counts
+        factory=AllSpectralLM
+    elif arch=="v19":
+        factory=GlobalSpectralLM;counts=spectral_counts
+    else:raise ValueError("unknown checkpoint architecture")
+    if payload["revision"]!=REVISION or counts(c)["trainable_parameters"]>BUDGET:
         raise ValueError("unexpected V19 checkpoint")
-    m=GlobalSpectralLM(c);m.load_state_dict(payload["state"],strict=True);del payload
+    m=factory(c);m.load_state_dict(payload["state"],strict=True);del payload
+    if arch=="v191":
+        torch.set_float32_matmul_precision("highest")
+        if d.type=="cuda":torch.backends.cuda.matmul.allow_tf32=False
     m=m.to(device=d,dtype=torch.bfloat16 if d.type=="cuda" else torch.float32).eval()
     tok=AutoTokenizer.from_pretrained(TEACHER,revision=REVISION,trust_remote_code=False)
     print(a.prompt+complete(m,tok,a.prompt,a.tokens,d))

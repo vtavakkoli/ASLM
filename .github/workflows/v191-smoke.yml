@@ -1,0 +1,25 @@
+name: V0.19.1 all-spectral numerical checks
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/*191*'
+      - 'aslm/v19_campaign.py'
+      - 'aslm/v19_generate.py'
+      - 'tests/test_v191.py'
+      - '.github/workflows/v191-smoke.yml'
+jobs:
+  numerical-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e .
+      - run: python -m aslm.v191_config
+      - run: python -m unittest discover -s tests -p test_v191.py -v
+      - run: python -m unittest discover -s tests -p test_v19.py -v
+      - run: python -m aslm.v19_campaign --help
