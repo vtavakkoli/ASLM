@@ -1,0 +1,24 @@
+name: V0.19.2 low-memory optimizer checks
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'aslm/*192*'
+      - 'aslm/v19_campaign.py'
+      - 'tests/test_v192.py'
+      - '.github/workflows/v192-smoke.yml'
+jobs:
+  optimizer-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e .
+      - run: python -m unittest discover -s tests -p test_v192.py -v
+      - run: python -m unittest discover -s tests -p test_v191.py -v
+      - run: python -m unittest discover -s tests -p test_v19.py -v
+      - run: python -m aslm.v19_campaign --help

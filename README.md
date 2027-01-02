@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.19.1-7c3aed)](#v0191--all-spectral-a100)
+[![Version](https://img.shields.io/badge/version-0.19.2-7c3aed)](#v0192--24gb-gpu-training)
+[![V0.19.2 optimizer checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v192-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v192-smoke.yml)
 [![V0.19.1 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v191-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v191-smoke.yml)
 [![V0.19 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v19-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v19-smoke.yml)
 [![V0.18 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v18-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v18-smoke.yml)
@@ -23,6 +24,30 @@
 **A standalone causal language-model research platform for block-adaptive spectral computation, error-controlled inference and verified multi-token decoding.**
 
 ASLM investigates whether useful neural representations can be learned and computed in a sparse spectral domain, rather than only compressing a conventional dense model for storage. It is an independent model architecture; Qwen, DFlash and other pretrained targets are not required.
+
+## V0.19.2 — 24GB GPU training
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V192_24GB_Colab.ipynb)
+
+Same **1,785,208,704 parameters, all 32 spectral decoder blocks** as V0.19.1. On a native-BF16 GPU with at least 21 GiB visible memory, train with `--optimizer auto`: use full AdamW at >=38 GiB, blockwise bitsandbytes AdamW8bit on smaller GPUs, or CPU-offloaded FP32 AdamW if bitsandbytes cannot be imported. The notebook retries a failed memory smoke with CPU offload in a fresh process, preserving the teacher cache rather than resuming partially updated weights.
+
+Approximate training-array residency (parameters + gradients + optimizer moments, before activations, casts, workspaces and allocator overhead):
+
+| Optimizer | GPU GiB | CPU moment GiB |
+|---|---:|---:|
+| FP32 AdamW | 26.60 | 0 |
+| Blockwise AdamW8bit | 16.63 | 0 |
+| CPU-offloaded FP32 AdamW | 13.30 | 13.30 |
+
+FP32 trainable weights and gradients remain intact, BF16 autocast is used for major matrix products, activation checkpointing is enabled, and low-memory modes disable the autocast weight cache. Peak allocated/reserved GPU memory is recorded. CPU offload is a slower fallback. These are estimates, not measured 24GB GPU feasibility; full-size GPU smoke must pass at the requested context and accumulation. Numerical tolerances and architecture remain unchanged.
+
+```bash
+python -m pip install -e '.[v19,int8]'
+python -m nltk.downloader punkt_tab punkt
+python scripts/launch_v19.py --workers 1 --output logs/v192-24gb -- --architecture v191 --optimizer auto --full-geometry-smoke --tokens 10000000 --train-windows 8192 --context 256 --keep 64 --accumulation 4 --max-train-minutes 120
+```
+
+For Colab, use the notebook above (automatic CPU-offload smoke retry and ZIP export). If a terminal smoke fails due to optimizer memory, choose a fresh output directory with `--optimizer cpu-offload`. Do not bypass the actual cache correctness gate.
 
 ## V0.19.1 — All-Spectral A100
 

@@ -25,6 +25,7 @@ from .v13_tasks import make_manifest,validate_manifest
 from .v16_colab import window_key,text_samples
 from .v16_campaign import atomic_save
 from .v12_train import setup,barrier
+from .v192_optim import CHOICES, make_optimizer, memory_snapshot
 
 
 def read(path):return json.loads(Path(path).read_text())
@@ -216,19 +217,23 @@ def train(a,rank,world,device,*,tiny=False):
         for block in m.blocks:fully_shard(block,mesh=mesh,mp_policy=policy)
         fully_shard(m,mesh=mesh,mp_policy=policy)
     else:m.to(device)
-    opt=torch.optim.AdamW(m.parameters(),lr=STAGES[0][3],weight_decay=.01,
-                         foreach=False,fused=(architecture(a)=="v191" and world==1 and device.type=="cuda"))
+    opt,optimizer_info=make_optimizer(m.parameters(),getattr(a,"optimizer","auto"),STAGES[0][3],device,world,n)
+    cache_casts=optimizer_info["autocast_weight_cache"]
+    if rank==0:
+        print("Optimizer:",json.dumps(optimizer_info),flush=True)
+        print("GPU memory before training:",memory_snapshot(device),flush=True)
     perstep=world*a.accumulation*a.context;planned=max(3,math.ceil(a.tokens/perstep))
     if a.smoke:planned=3
     report={"status":"running","teacher":TEACHER,"revision":REVISION,"config":asdict(c),"counts":counts_for(a,c),"architecture":architecture(a),
         "world_size":world,"tokens_per_step":perstep,"requested_tokens":a.tokens,"planned_steps":planned,
+        "optimizer":optimizer_info,"memory_before_training":memory_snapshot(device),
         "distinct_training_input_tokens":len(windows["train"])*a.context,"steps":0,"input_token_exposures":0,
         "supervised_tokens":0,"stages":[],"settings":identity(a),"checkpoint_note":"portable BF16 weights only"}
     if rank==0:write_json(out/"training.json",report)
     order=list(range(len(windows["train"])));rng=random.Random(a.seed);rng.shuffle(order)
     start=time.monotonic();best=math.inf;cursor=0
     def validate():
-        with torch.autocast(device_type=device.type,dtype=torch.bfloat16,enabled=device.type=="cuda"):
+        with torch.autocast(device_type=device.type,dtype=torch.bfloat16,enabled=device.type=="cuda",cache_enabled=cache_casts):
             val=heldout(m,windows["validation"],device,a.keep)
         m.train()
         return val
@@ -256,7 +261,7 @@ def train(a,rank,world,device,*,tiny=False):
                 w=windows["train"][i].to(device)
                 row=torch.load(source/"targets"/f"{i:07d}.pt",weights_only=True,map_location="cpu")
                 if row["window"]!=meta["windows"]["train"][i]:raise ValueError("cached target mismatch")
-                with torch.autocast(device_type=device.type,dtype=torch.bfloat16,enabled=device.type=="cuda"):
+                with torch.autocast(device_type=device.type,dtype=torch.bfloat16,enabled=device.type=="cuda",cache_enabled=cache_casts):
                     result,features=m(w[:,:-1],logits_to_keep=a.keep,return_relations=True)
                 loss,_=losses(result.logits,w[:,1:][:,-a.keep:],features,row["ids"].to(device),
                     row["logp"].to(device),row["relations"].to(device),a.temperature,weights)
@@ -264,6 +269,9 @@ def train(a,rank,world,device,*,tiny=False):
                 (loss/a.accumulation).backward();total_loss+=float(loss.detach())/a.accumulation
             cursor+=a.accumulation
             torch.nn.utils.clip_grad_norm_(m.parameters(),1.,error_if_nonfinite=True,foreach=False)
+            if stage_index==0 and step==0 and device.type=="cuda" and optimizer_info["resolved"]!="adamw":
+                # Release idle allocator blocks before moments are first materialized.
+                torch.cuda.empty_cache()
             opt.step();done+=1;report["steps"]+=1
             report["input_token_exposures"]+=perstep;report["supervised_tokens"]+=world*a.accumulation*a.keep
             if done==1 or done%a.log_every==0 or done==limit:
@@ -273,8 +281,10 @@ def train(a,rank,world,device,*,tiny=False):
                 if rank==0:
                     eta=(limit-done)*perstep/rate
                     if a.max_train_minutes:eta=min(eta,max(0,a.max_train_minutes*60*fraction-elapsed))
+                    mem=memory_snapshot(device);report["memory"]=mem
                     report["last"]={"stage":name,"steps":done,"loss":float(average),"lr":lr,"tokens_per_second":rate,"eta_seconds":eta}
-                    print(f"{name} {done}/{limit} | {report['input_token_exposures']:,} tokens | loss={float(average):.4f} | {rate:.1f} tok/s | ETA {eta:.0f}s",flush=True)
+                    memory_text=(f" | GPU peak {mem['peak_reserved_bytes']/2**30:.2f} GiB reserved" if mem else "")
+                    print(f"{name} {done}/{limit} | {report['input_token_exposures']:,} tokens | loss={float(average):.4f} | {rate:.1f} tok/s | ETA {eta:.0f}s{memory_text}",flush=True)
                     write_json(out/"training.json",report)
         opt.zero_grad(set_to_none=True);val=validate()
         report["stages"].append({"name":name,"steps":done,"planned":limit,"validation":val,"seconds":time.monotonic()-stamp})
@@ -288,6 +298,7 @@ def train(a,rank,world,device,*,tiny=False):
         if rank==0:write_json(out/"training.json",report)
     report["status"]="completed" if report["steps"]>=planned else "time_limited"
     report["elapsed_seconds"]=time.monotonic()-start
+    report["memory"]=memory_snapshot(device)
     if rank==0:write_json(out/"training.json",report)
     del m,opt;gc.collect()
 
@@ -359,6 +370,10 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--phase",choices=("prepare","train","evaluate"),required=True)
     p.add_argument("--architecture",choices=("v19","v191"),default="v19")
+    p.add_argument("--optimizer",choices=CHOICES,default="auto",
+                   help="auto: FP32 AdamW on >=38 GiB, 8-bit AdamW on smaller CUDA GPUs, CPU offload if unavailable")
+    p.add_argument("--full-geometry-smoke",action="store_true",
+                   help="three optimizer updates using the requested context/keep/topk/accumulation")
     p.add_argument("--output",type=Path,required=True);p.add_argument("--teacher-cache",type=Path)
     p.add_argument("--tokens",type=int,default=10_000_000);p.add_argument("--context",type=int,default=256)
     p.add_argument("--keep",type=int,default=64);p.add_argument("--topk",type=int,default=256)
@@ -375,11 +390,12 @@ def main():
     p.add_argument("--max-gen",type=int,default=256);p.add_argument("--smoke",action="store_true")
     a=p.parse_args()
     if a.smoke:
-        a.context=32;a.keep=8;a.topk=16;a.train_windows=max(2,int(os.environ.get("WORLD_SIZE","1")))
-        # Keep smoke data geometry consistent across prepare/train/evaluate:
-        # launch all phases with a common --train-windows >= world; default 8.
+        if not a.full_geometry_smoke:
+            a.context=32;a.keep=8;a.topk=16;a.accumulation=1
+        # The memory smoke retains full context and accumulation; all phases
+        # construct identical small data caches and run three real updates.
         a.train_windows=8;a.validation_windows=2;a.test_windows=2;a.train_corpus="wikitext103"
-        a.max_train_minutes=0;a.accumulation=1;a.fast50=False;a.prompts=1;a.decode_tokens=8;a.repeats=1
+        a.max_train_minutes=0;a.fast50=False;a.prompts=1;a.decode_tokens=8;a.repeats=1
     if not 1<=a.keep<=a.context or a.context<12 or min(a.tokens,a.train_windows,a.validation_windows,a.test_windows,
         a.topk,a.accumulation,a.threads,a.log_every,a.prompts,a.decode_tokens,a.repeats)<1 or a.temperature<=0 or a.max_train_minutes<0:
         p.error("invalid geometry or budget")
@@ -391,7 +407,12 @@ def main():
     try:
         if torch.cuda.get_device_capability(device)[0]<8 or not torch.cuda.is_bf16_supported():raise RuntimeError("native BF16 GPU required")
         gib=torch.cuda.get_device_properties(device).total_memory/2**30
-        if a.phase=="train" and world==1 and gib<38:raise RuntimeError("1.8B AdamW requires a 40GB+ GPU or sharded multi-GPU training")
+        if a.phase=="train" and world==1 and gib<38 and a.optimizer=="adamw":
+            raise RuntimeError("Full FP32 AdamW arrays exceed this GPU budget; choose --optimizer auto, adamw8bit, or cpu-offload")
+        if a.phase=="train" and world>1 and a.optimizer not in ("auto","adamw"):
+            raise RuntimeError("Use sharded AdamW for distributed training")
+        torch.cuda.reset_peak_memory_stats(device)
+        print(f"GPU {torch.cuda.get_device_name(device)} | {gib:.2f} GiB | phase={a.phase}",flush=True)
         if a.phase in ("prepare","evaluate") and gib<21:raise RuntimeError("9B BF16 teacher requires a 24GB-class GPU or larger")
         if a.phase=="evaluate" and world!=1:raise RuntimeError("evaluation must run on one GPU")
         if a.phase=="train" and a.train_windows<world:raise ValueError("training windows must cover all ranks")
@@ -400,6 +421,14 @@ def main():
             prepare(a,rank,world,device)
         elif a.phase=="train":train(a,rank,world,device)
         else:evaluate(a,device)
+    except torch.cuda.OutOfMemoryError as exc:
+        # Never continue partially applied optimizer updates. A fresh process
+        # may retry from the intact teacher cache and initialization files.
+        if rank==0:
+            a.output.mkdir(parents=True,exist_ok=True)
+            write_json(a.output/"memory-failure.json",{"phase":a.phase,"optimizer_requested":a.optimizer,
+                "memory":memory_snapshot(device),"error":str(exc)})
+        raise
     finally:
         if world>1:dist.destroy_process_group()
 
