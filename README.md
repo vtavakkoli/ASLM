@@ -1,6 +1,7 @@
 # ASLM — Adaptive Spectral Language Model
 
-[![Version](https://img.shields.io/badge/version-0.19.2-7c3aed)](#v0192--24gb-gpu-training)
+[![Version](https://img.shields.io/badge/version-0.19.3-7c3aed)](#v0193--adaptive-colab-gpu-training)
+[![V0.19.3 adaptive precision checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v193-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v193-smoke.yml)
 [![V0.19.2 optimizer checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v192-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v192-smoke.yml)
 [![V0.19.1 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v191-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v191-smoke.yml)
 [![V0.19 numerical checks](https://github.com/vtavakkoli/ASLM/actions/workflows/v19-smoke.yml/badge.svg)](https://github.com/vtavakkoli/ASLM/actions/workflows/v19-smoke.yml)
@@ -24,6 +25,12 @@
 **A standalone causal language-model research platform for block-adaptive spectral computation, error-controlled inference and verified multi-token decoding.**
 
 ASLM investigates whether useful neural representations can be learned and computed in a sparse spectral domain, rather than only compressing a conventional dense model for storage. It is an independent model architecture; Qwen, DFlash and other pretrained targets are not required.
+
+## V0.19.3 — Adaptive Colab GPU training
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vtavakkoli/ASLM/blob/main/notebooks/ASLM_V193_Adaptive_GPU_Colab.ipynb)
+
+No native-BF16-only assertion. `--precision auto` probes actual CUDA matmul support, selects native BF16 or falls back to FP16, and records the GPU model, capability, free memory and dtype in `hardware.json`. FP16 training uses explicit loss scaling and retries nonfinite gradients without applying an update. All 32 spectral decoder blocks and the 1.785B architecture are preserved. Below 21 GiB or with limited free device memory, the teacher may be dispatched across CPU/GPU; below 18 GiB, auto uses CPU gradient and moment offload. Offloaded teacher timing is reported separately and never qualifies for a resident GPU speedup claim. These paths require ample available host RAM and may be slow. The three-update full-model smoke and FP32/selected-precision cache audit remain required; hardware feasibility and quality must be measured, not inferred from memory estimates.
 
 ## V0.19.2 — 24GB GPU training
 

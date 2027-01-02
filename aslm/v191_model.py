@@ -156,8 +156,8 @@ class AllSpectralLM(GlobalSpectralLM):
     def forward(self,*args,**kwargs):
         # BF16 stored weights + FP32 residuals require autocast at the vocabulary head.
         # FP32 master training inherits the caller's autocast context.
-        if self.lift.weight.dtype==torch.bfloat16:
-            with torch.autocast(device_type=self.lift.weight.device.type,dtype=torch.bfloat16):
+        if self.lift.weight.dtype in (torch.bfloat16,torch.float16):
+            with torch.autocast(device_type=self.lift.weight.device.type,dtype=self.lift.weight.dtype):
                 return super().forward(*args,**kwargs)
         return super().forward(*args,**kwargs)
 

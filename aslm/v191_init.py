@@ -11,19 +11,19 @@ from .v16_campaign import atomic_save
 
 
 @torch.no_grad()
-def initialize(teacher,c,out,seed):
+def initialize(teacher,c,out,seed,compute_device=None):
     w=teacher.get_input_embeddings().weight
     if w.shape[1]<c.dim:
         raise ValueError("teacher hidden width too small for aligned initialization")
-    device=w.device; d=basis_for(8,device)
+    device=compute_device or w.device; d=basis_for(8,device)
     rng=torch.Generator().manual_seed(seed)
-    ids=torch.randperm(w.shape[0],generator=rng)[:min(4096,w.shape[0])].to(device)
-    sample=w.index_select(0,ids).float()
+    ids=torch.randperm(w.shape[0],generator=rng)[:min(4096,w.shape[0])].to(w.device)
+    sample=w.index_select(0,ids).to(device=device,dtype=torch.float32)
     hidden=sample.square().mean(0).topk(c.dim).indices.sort().values
     sample=sample.index_select(1,hidden)
     torch.manual_seed(seed)
     _,_,directions=torch.pca_lowrank(sample,q=c.embedding_rank,center=False,niter=2)
-    coords=torch.cat([(w[i:i+4096].index_select(1,hidden).float()@directions).cpu()
+    coords=torch.cat([(w[i:i+4096].index_select(1,hidden.to(w.device)).to(device=device,dtype=torch.float32)@directions).cpu()
                        for i in range(0,w.shape[0],4096)])
     lift=(d@directions.reshape(c.dim//8,8,c.embedding_rank)).reshape(c.dim,c.embedding_rank)
     atomic_save({"embedding":coords.bfloat16(),"lift":lift.cpu().bfloat16()},out/"embedding-init.pt")
@@ -31,7 +31,7 @@ def initialize(teacher,c,out,seed):
     def compact(weight,rows,cols):
         m,n=len(rows),len(cols)
         # Selected teacher submatrix, transformed in orthonormal 8x8 tiles.
-        a=weight.index_select(0,rows).index_select(1,cols).float()
+        a=weight.index_select(0,rows.to(weight.device)).index_select(1,cols.to(weight.device)).to(device=device,dtype=torch.float32)
         s=d@a.reshape(m//8,8,n//8,8).permute(0,2,1,3)@d.T
         score=s.square().sum((0,2))
         idx=score.topk(c.k//8,dim=-1).indices.sort(-1).values
@@ -44,7 +44,7 @@ def initialize(teacher,c,out,seed):
         down=mlp.down_proj.weight
         if down.shape[1]<c.ff:
             raise ValueError(f"teacher FFN layer {i+1} is smaller than student")
-        neuron=down[::8].float().square().sum(0).topk(c.ff).indices.sort().values
+        neuron=down[::8].to(device=device,dtype=torch.float32).square().sum(0).topk(c.ff).indices.sort().values
         state={"gate_proj":compact(mlp.gate_proj.weight,neuron,hidden),
                "up_proj":compact(mlp.up_proj.weight,neuron,hidden),
                "down_proj":compact(down,hidden,neuron)}

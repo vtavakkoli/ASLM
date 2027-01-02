@@ -41,9 +41,11 @@ def layer_trace(model,windows,device,audit):
 
 
 @torch.no_grad()
-def dual_audit(model,windows,device):
+def dual_audit(model,windows,device,deployment_dtype=torch.bfloat16):
     result={}
-    for name,dtype in (("float32",torch.float32),("bfloat16",torch.bfloat16)):
+    name=str(deployment_dtype).split(".")[-1]
+    if deployment_dtype not in (torch.bfloat16,torch.float16):raise ValueError("expected deployment precision")
+    for name,dtype in (("float32",torch.float32),(name,deployment_dtype)):
         model.to(device=device,dtype=dtype).eval()
         audit=cache_audit(model,windows,device,dtype)
         audit["trace"]=layer_trace(model,windows,device,audit)

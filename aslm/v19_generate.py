@@ -11,6 +11,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint",required=True);p.add_argument("--prompt",required=True)
     p.add_argument("--tokens",type=int,default=128);p.add_argument("--device",default="cuda:0")
+    p.add_argument("--precision",choices=("auto","bfloat16","float16"),default="auto")
     a=p.parse_args()
     from transformers import AutoTokenizer
     d=torch.device(a.device)
@@ -29,7 +30,12 @@ def main():
     if arch=="v191":
         torch.set_float32_matmul_precision("highest")
         if d.type=="cuda":torch.backends.cuda.matmul.allow_tf32=False
-    m=m.to(device=d,dtype=torch.bfloat16 if d.type=="cuda" else torch.float32).eval()
+    dtype=torch.float32
+    if d.type=="cuda":
+        from .v193_precision import probe
+        dtype,info=probe(d,a.precision)
+        print("GPU precision:",info["precision"])
+    m=m.to(device=d,dtype=dtype).eval()
     tok=AutoTokenizer.from_pretrained(TEACHER,revision=REVISION,trust_remote_code=False)
     print(a.prompt+complete(m,tok,a.prompt,a.tokens,d))
 
